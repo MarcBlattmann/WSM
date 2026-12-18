@@ -1303,23 +1303,30 @@ bool WindowStreamer::focus_guest_window(const GuestWin& g, bool pointer_click, i
         for (const auto& [wid, w] : wins_) if (wid != kMenuBarWid) windows.push_back({w.x,w.y,w.w,w.h,w.z});
         sw = screen_w_; sh = screen_h_;
     }
-    if (pointer_click && !guest_point_covered(x, y, g.z, windows)) return true;
-    if (!pointer_click && std::none_of(windows.begin(), windows.end(), [&](const auto& w){return w.z > g.z;})) return true;
+    const bool behind_any = std::any_of(windows.begin(), windows.end(), [&](const auto& w) { return w.z > g.z; });
     const auto now = now_ms();
-    if (last_raise_pid_.load() == g.pid && now - last_raise_ms_.load() < 300) return true;
+    if (behind_any) {
+        pending_front_pid_.store(g.pid);
+        pending_front_ms_.store(now);
+    }
+    if (pointer_click && !guest_point_covered(x, y, g.z, windows)) return true;
+    if (!pointer_click && !behind_any) return true;
+    // The clicked point is currently covered by another app inside macOS: never let the click
+    // pass through to that other app while we are raising this one.
+    if (last_raise_pid_.load() == g.pid && now - last_raise_ms_.load() < 300) return !pointer_click;
     if (auto point = visible_title_point({g.x,g.y,g.w,g.h,g.z}, windows, sw, sh)) {
-        // This activates the real guest window in HID order before the actual
-        // click, rather than waiting behind a potentially slow SSH/open call.
+        // Activate the real guest window in HID order; consume the raising click when the
+        // target point is covered so it cannot hit the covering app before macOS restacks.
         last_raise_pid_ = g.pid; last_raise_ms_ = now;
         queue_abs(point->first, point->second);
         queue_events("E{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"left\"}}");
         queue_events("E{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"left\"}}");
-        return true;
+        return !pointer_click;
     }
-    // Completely covered: activate first and consume this click, so it cannot
+    // Completely covered: activate via open -b and consume this click so it cannot
     // operate a different application underneath the independent host window.
     if (!g.bundle.empty() && now - last_raise_ms_.load() >= 300) {
-        last_raise_pid_ = 0; last_raise_ms_ = now;
+        last_raise_pid_ = g.pid; last_raise_ms_ = now;
         std::thread([this, bundle = g.bundle] { quick(gui_open_command(bundle), nullptr, 15000); }).detach();
     }
     return false;
@@ -1623,11 +1630,22 @@ void WindowStreamer::capture_loop() {
         }
 
         bool any_bar_menu = false;
-        for (const GuestWin& w : list) if (w.menubar_child) { any_bar_menu = true; break; }
+        uint32_t front_pid = 0;
+        int front_z = INT_MIN;
+        for (const GuestWin& w : list) {
+            if (w.menubar_child) any_bar_menu = true;
+            if (w.wid != kMenuBarWid && app_layer(w.layer) && !w.menubar_child && w.z > front_z) {
+                front_z = w.z;
+                front_pid = w.pid;
+            }
+        }
         const int64_t now_cap = now_ms();
         const bool bar_menu_active = any_bar_menu ||
                                      (now_cap - menubar_click_ms_.load() < 350) ||
                                      (now_cap - menu_closed_ms_.load() < 150);
+        const uint32_t target_front = pending_front_pid_.load();
+        const bool app_switch_in_flight = target_front != 0 && target_front != front_pid &&
+                                          (now_cap - pending_front_ms_.load() < 800);
 
         struct Out { uint32_t wid; int pw, ph, y0, y1; bool full; std::vector<uint8_t> px; double radius = 24; int bar_h_px = 0; double scale = 1.0; uint8_t skirt_bg[4]{0, 0, 0, 255}; };
         std::vector<Out> outs;
@@ -1640,10 +1658,12 @@ void WindowStreamer::capture_loop() {
             if (!is_menubar && px + pw > fw) pw = fw - px;
             if (!is_menubar && py + ph > fh) ph = fh - py;
             if (pw <= 0 || ph <= 0) continue;
-            // While a top-bar menu or submenu is opening/open/fading, hold existing app windows on
-            // their clean pre-menu frame so macOS drawing a dropdown or submenu over the app in
-            // the shared framebuffer never bakes a shifted ghost copy into the app window.
-            if (bar_menu_active && app_layer(g.layer) && !g.menubar_child && prev.count(g.wid)) {
+            // While a top-bar menu or submenu is opening/open/fading, or while another app is
+            // mid-raise in macOS before window-reporter updates z-order, hold non-target app
+            // windows on their clean pre-switch frame so neither menus nor the raised app flash
+            // inside another app's window.
+            if (app_layer(g.layer) && !g.menubar_child && prev.count(g.wid) &&
+                (bar_menu_active || (app_switch_in_flight && g.pid != target_front))) {
                 redo.insert(g.wid);
                 continue;
             }
@@ -2026,7 +2046,7 @@ void WindowStreamer::capture_loop() {
         if (vnc) {
             // Event driven: wake when QEMU sends changed pixels or the window list changes.
             std::unique_lock<std::mutex> lk(cap_mu_);
-            const int wait_ms = (bar_menu_active || !redo.empty()) ? 25 : 100;
+            const int wait_ms = (bar_menu_active || app_switch_in_flight || !redo.empty()) ? 25 : 100;
             cap_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] { return cap_kick_.exchange(false); });
         } else {
             // Screendumps: as fast as they come while the user types or clicks; ~6 fps otherwise
@@ -2432,9 +2452,24 @@ void WindowStreamer::fit_offscreen_windows() {
             int tx = w.x, ty = w.y;
             if (have_bar && w.w >= 420 && w.h >= 260) {
                 // Align the guest window directly below macOS's menu bar so Liquid Glass dropdown
-                // menus refract the app's own pixels 1:1 instead of stray corners or dark backdrop.
-                tx = std::clamp(menubar_x0_ - kMenuBarPadL, 0, std::max(0, sw - w.w));
-                ty = std::clamp(top_limit, 0, std::max(0, sh - w.h));
+                // menus refract the app's own pixels 1:1 — but skip stacking on top of another
+                // top-level app already parked there so multi-app usage stays uncovered.
+                const int cand_x = std::clamp(menubar_x0_ - kMenuBarPadL, 0, std::max(0, sw - w.w));
+                const int cand_y = std::clamp(top_limit, 0, std::max(0, sh - w.h));
+                bool spot_taken = false;
+                for (const auto& [ow, o] : wins_) {
+                    if (ow == wid || ow == kMenuBarWid || o.layer != 0) continue;
+                    if (std::abs(o.x - cand_x) <= 40 && std::abs(o.y - cand_y) <= 40) { spot_taken = true; break; }
+                }
+                if (!spot_taken) {
+                    tx = cand_x;
+                    ty = cand_y;
+                } else if (w.y + w.h > sh) {
+                    ty = std::max(top_limit, sh - w.h - 8);
+                } else {
+                    fitted_.insert(wid);
+                    continue;
+                }
             } else if (w.y + w.h > sh) {
                 ty = std::max(top_limit, sh - w.h - 8);
             } else {
@@ -2603,12 +2638,33 @@ bool WindowStreamer::on_window_action(const proto::WindowActionEvent& ev) {
     if (!lookup(ev.window_id, g)) return (ev.window_id & kIdBase) != 0;
     if (ev.action == static_cast<uint32_t>(proto::WindowActionKind::Focus)) {
         release_held_input(false);
-        if (app_layer(g.layer)) { focused_host_id_.store(ev.window_id); host_focus_ms_.store(now_ms()); }
+        if (app_layer(g.layer)) {
+            focused_host_id_.store(ev.window_id);
+            host_focus_ms_.store(now_ms());
+            pending_front_pid_.store(g.pid);
+            pending_front_ms_.store(now_ms());
+        }
     }
     if (ev.action == static_cast<uint32_t>(proto::WindowActionKind::Focus) && app_layer(g.layer) && !g.bundle.empty()) {
-        // A real pointer press can focus naturally; injecting another click first
-        // would turn an ordinary title-bar click into a double-click.
-        if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000) && !(GetAsyncKeyState(VK_RBUTTON) & 0x8000)) focus_guest_window(g);
+        const bool btn_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) || (GetAsyncKeyState(VK_RBUTTON) & 0x8000);
+        if (!btn_down) {
+            focus_guest_window(g);
+        } else {
+            // Pointer is held (e.g. grabbing a background window's title bar on Windows): raise
+            // via open -b without injecting a mouse click so the window is already in front in
+            // macOS by the time the user interacts with it.
+            bool behind = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (const auto& [wid, w] : wins_)
+                    if (wid != kMenuBarWid && app_layer(w.layer) && w.z > g.z) { behind = true; break; }
+            }
+            const auto now = now_ms();
+            if (behind && now - last_raise_ms_.load() >= 300) {
+                last_raise_pid_ = g.pid; last_raise_ms_ = now;
+                std::thread([this, bundle = g.bundle] { quick(gui_open_command(bundle), nullptr, 15000); }).detach();
+            }
+        }
         return true;
     }
     if (ev.action == static_cast<uint32_t>(proto::WindowActionKind::Move)) {

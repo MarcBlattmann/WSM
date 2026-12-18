@@ -282,6 +282,8 @@ private:
     void* sh_out_ = nullptr;
     std::atomic<int64_t> last_raise_ms_{0};
     std::atomic<uint32_t> last_raise_pid_{0};
+    std::atomic<uint32_t> pending_front_pid_{0};   // app being raised on Windows before window-reporter catches up
+    std::atomic<int64_t> pending_front_ms_{0};
     std::atomic<uint32_t> suppressed_buttons_{0};
     float wheel_remainder_ = 0; // host UI thread; retain precise touchpad deltas
     float hwheel_remainder_ = 0;  // the same for sideways scrolling
