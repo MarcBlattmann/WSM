@@ -136,6 +136,13 @@ int main() {
     for (size_t i = 3; i < dark_pixels.size(); i += 4) dark_pixels[i] = 255;
     round_window_pixels(dark_pixels.data(), 80, 60, 24);
     CHECK(dark_pixels[(24 * 80 + 24) * 4 + 3] == 255);
+    // Continuous squircle clips deeper along the corner transition (y=0, x=24) than a plain circle.
+    std::vector<uint8_t> tahoe_pixels(200 * 200 * 4, 255);
+    round_window_pixels(tahoe_pixels.data(), 200, 200, 28);
+    CHECK(tahoe_pixels[(0 * 200 + 24) * 4 + 3] < 128);
+    CHECK(tahoe_pixels[(7 * 200 + 7) * 4 + 3] == 0);
+    CHECK(tahoe_pixels[(12 * 200 + 12) * 4 + 3] == 255);
+    for (size_t i = 0; i < tahoe_pixels.size(); i += 4) CHECK(tahoe_pixels[i] <= tahoe_pixels[i + 3]);
     for (size_t i = 0; i < corner_pixels.size(); i += 4) CHECK(corner_pixels[i] <= corner_pixels[i+3]);
     CHECK(desktop_elapsed_seconds(" 03:01\n") == 181);
     CHECK(desktop_elapsed_seconds("01:02:03") == 3723);
