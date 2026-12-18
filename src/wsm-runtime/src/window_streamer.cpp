@@ -1179,13 +1179,16 @@ void WindowStreamer::restack_host_windows() {
 }
 
 // Caller holds mu_.
+static constexpr int kMenuBarPadL = 10;
+
 void WindowStreamer::sync_host_window(GuestWin& g) {
     if (g.wid == kMenuBarWid || g.menubar_child) {
         proto::WindowDescriptor d{};
         d.window_id = kIdBase | g.wid;
         d.pid = g.pid;
         d.style_flags = (1u << 3) | (1u << 6);   // guest-drawn, menu-like (no focus, topmost)
-        d.bounds = {g.x + menubar_off_.first, g.y + menubar_off_.second, g.w, g.h};
+        const int pad_x = g.menubar_child ? kMenuBarPadL : 0;
+        d.bounds = {g.x + menubar_off_.first + pad_x, g.y + menubar_off_.second, g.w, g.h};
         d.visible = 1;
         compositor_.create_or_update_window(d, g.wid == kMenuBarWid ? "Menu bar" : g.owner);
         return;
@@ -1636,29 +1639,35 @@ void WindowStreamer::capture_loop() {
             Out o{g.wid, pw, ph, 0, ph - 1, true, {}};
             o.scale = std::min(sx, sy);
             o.radius = full.count(g.wid) ? 0.0
-                     : (app_layer(g.layer) ? 24.0 : (g.menubar_child || g.layer == 101 ? 14.0 : 8.0)) * o.scale;
+                     : (app_layer(g.layer) ? 24.0 : (g.menubar_child || g.layer == 101 ? 12.0 : 8.0)) * o.scale;
             o.px.resize(static_cast<size_t>(pw) * ph * 4);
             const size_t stride = static_cast<size_t>(pw) * 4;
             if (is_menubar) {
-                // Copy the app's menu items and cleanly extend the bar's background across the
-                // full app window width without pulling in macOS's right-side status icons.
+                // Pad menu items right of the rounded top-left corner and extend the bar's
+                // background across the full app window width without pulling in status icons.
                 const int bar_rows = std::clamp(mb_h > 0 ? static_cast<int>(std::lround(mb_h * sy)) : ph, 1, std::min(ph, fh - py));
-                const int items_w = std::clamp(static_cast<int>((mb_x1 - mb_x0) * sx), 0, std::min(pw, fw - px));
+                const int pad_l = std::min(pw, static_cast<int>(std::lround(kMenuBarPadL * sx)));
+                const int items_w = std::clamp(static_cast<int>((mb_x1 - mb_x0) * sx), 0, std::min(pw - pad_l, fw - px));
                 const int bg_x = std::clamp(px + items_w, 0, fw - 1);
                 for (int row = 0; row < bar_rows; ++row) {
                     const uint8_t* r = src + (static_cast<size_t>(py + row) * fw + px) * bpp;
                     uint8_t* d = &o.px[row * stride];
                     if (bpp == 4) {
-                        if (items_w > 0) std::memcpy(d, r, static_cast<size_t>(items_w) * 4);
                         const uint8_t* bgp = src + (static_cast<size_t>(py + row) * fw + bg_x) * 4;
-                        for (int c = items_w; c < pw; ++c) {
+                        for (int c = 0; c < pad_l; ++c) {
+                            uint8_t* outp = d + static_cast<size_t>(c) * 4;
+                            outp[0] = bgp[0]; outp[1] = bgp[1]; outp[2] = bgp[2]; outp[3] = 255;
+                        }
+                        if (items_w > 0) std::memcpy(d + static_cast<size_t>(pad_l) * 4, r, static_cast<size_t>(items_w) * 4);
+                        for (int c = pad_l + items_w; c < pw; ++c) {
                             uint8_t* outp = d + static_cast<size_t>(c) * 4;
                             outp[0] = bgp[0]; outp[1] = bgp[1]; outp[2] = bgp[2]; outp[3] = 255;
                         }
                     } else {
-                        for (int c = 0; c < items_w; ++c, r += 3, d += 4) { d[0] = r[2]; d[1] = r[1]; d[2] = r[0]; d[3] = 255; }
                         const uint8_t* bgp = src + (static_cast<size_t>(py + row) * fw + bg_x) * 3;
-                        for (int c = items_w; c < pw; ++c, d += 4) { d[0] = bgp[2]; d[1] = bgp[1]; d[2] = bgp[0]; d[3] = 255; }
+                        for (int c = 0; c < pad_l; ++c, d += 4) { d[0] = bgp[2]; d[1] = bgp[1]; d[2] = bgp[0]; d[3] = 255; }
+                        for (int c = 0; c < items_w; ++c, r += 3, d += 4) { d[0] = r[2]; d[1] = r[1]; d[2] = r[0]; d[3] = 255; }
+                        for (int c = pad_l + items_w; c < pw; ++c, d += 4) { d[0] = bgp[2]; d[1] = bgp[1]; d[2] = bgp[0]; d[3] = 255; }
                     }
                 }
                 if (ph > bar_rows) {
@@ -2034,7 +2043,8 @@ bool WindowStreamer::on_mouse_move(const proto::InputMouseMoveEvent& ev) {
     int gx = g.x + ev.x;
     if (g.wid == kMenuBarWid) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (ev.y >= menubar_h_) return true;
+        if (ev.y >= menubar_h_ || ev.x < kMenuBarPadL) return true;
+        gx = g.x + ev.x - kMenuBarPadL;
         if (menubar_x1_ > menubar_x0_) gx = std::min(gx, menubar_x1_);
     }
     // Hover alone stays on VNC (no screendump churn), but right after a click, key or scroll
@@ -2054,7 +2064,8 @@ bool WindowStreamer::on_mouse_button(const proto::InputMouseButtonEvent& ev) {
     int gx = g.x + ev.x;
     if (g.wid == kMenuBarWid) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (ev.y >= menubar_h_) return true;
+        if (ev.y >= menubar_h_ || ev.x < kMenuBarPadL) return true;
+        gx = g.x + ev.x - kMenuBarPadL;
         if (menubar_x1_ > menubar_x0_) gx = std::min(gx, menubar_x1_);
     }
     if (ev.pressed && !focus_guest_window(g, true, gx, g.y + ev.y)) {
