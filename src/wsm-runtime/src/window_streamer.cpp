@@ -1635,7 +1635,8 @@ void WindowStreamer::capture_loop() {
             }
             Out o{g.wid, pw, ph, 0, ph - 1, true, {}};
             o.scale = std::min(sx, sy);
-            o.radius = full.count(g.wid) ? 0.0 : (app_layer(g.layer) ? 24.0 : 8.0) * o.scale;
+            o.radius = full.count(g.wid) ? 0.0
+                     : (app_layer(g.layer) ? 24.0 : (g.menubar_child || g.layer == 101 ? 14.0 : 8.0)) * o.scale;
             o.px.resize(static_cast<size_t>(pw) * ph * 4);
             const size_t stride = static_cast<size_t>(pw) * 4;
             if (is_menubar) {
@@ -1696,10 +1697,12 @@ void WindowStreamer::capture_loop() {
                         if (panel_px(c, row)) { col[c]++; rowc[row]++; }
                 const int cmax = *std::max_element(col.begin(), col.end()), rmax = *std::max_element(rowc.begin(), rowc.end());
                 int l = 0, r = pw - 1, t = 0, b = ph - 1;
-                while (l < r && col[l] * 10 < cmax * 4) ++l;
-                while (r > l && col[r] * 10 < cmax * 4) --r;
-                while (t < b && rowc[t] * 10 < rmax * 4) ++t;
-                while (b > t && rowc[b] * 10 < rmax * 4) --b;
+                // Walk inward only through transparent shadow (< 15% panel background), so short
+                // submenus with dense text (e.g. 2-item Services menus) are never cropped mid-label.
+                while (l < r && col[l] * 100 < cmax * 15) ++l;
+                while (r > l && col[r] * 100 < cmax * 15) --r;
+                while (t < b && rowc[t] * 100 < rmax * 15) ++t;
+                while (b > t && rowc[b] * 100 < rmax * 15) --b;
                 std::lock_guard<std::mutex> lk(mu_);
                 if (auto wi = wins_.find(g.wid); wi != wins_.end() && wi->second.raw_w == g.raw_w && wi->second.raw_h == g.raw_h) {
                     GuestWin& m = wi->second;
@@ -1710,13 +1713,14 @@ void WindowStreamer::capture_loop() {
                     const int tl = static_cast<int>(l / sx), tr = static_cast<int>((pw - 1 - r) / sx);
                     const int tt = static_cast<int>((t + cy) / sy), tb = static_cast<int>((ph - 1 - b) / sy);
                     // macOS menu drop shadows are symmetric left-to-right, while the bottom shadow
-                    // is deeper than the top. Applying max(tl,tr,tt,tb) to every side cropped off
-                    // the left edge and top items of menus; trim horizontal and vertical separately.
+                    // is deeper than the top. Trim horizontal and vertical separately, stepping
+                    // 1 pt inside the dark outer shadow hairline when a margin is present.
                     int hx = (tl > 6 && tr > 6) ? std::min(tl, tr)
                            : (tl > 6 || tr > 6) ? std::min(std::max(tl, tr), 36) : 0;
+                    if (hx > 0) ++hx;
                     if (3 * hx >= m.raw_w) hx = 0;
-                    int top_m = (tt > 6 && 3 * tt < m.raw_h) ? std::min(tt, 40) : 0;
-                    int bot_m = (tb > 6 && 3 * tb < m.raw_h) ? tb : 0;
+                    int top_m = (tt > 6 && 3 * tt < m.raw_h) ? std::min(tt + 1, 40) : 0;
+                    int bot_m = (tb > 6 && 3 * tb < m.raw_h) ? tb + 1 : 0;
                     if (top_m + bot_m >= m.raw_h / 2) { top_m = 0; bot_m = 0; }
                     if (hx > 0 || top_m > 0 || bot_m > 0) {
                         m.trim_l = hx; m.trim_r = hx; m.trim_t = top_m; m.trim_b = bot_m;
@@ -1825,7 +1829,7 @@ void WindowStreamer::capture_loop() {
                     return 0.0;
                 };
                 // 1. Round top-left and top-right corners of the menu bar itself.
-                const double r_top = std::min(12.0 * o.scale, std::min(o.bar_h_px, o.pw / 2) / 1.52866483);
+                const double r_top = std::min(18.0 * o.scale, std::min(o.bar_h_px, o.pw / 2) / 1.52866483);
                 const int top_ext = std::min(static_cast<int>(std::ceil(r_top * 1.52866483)), std::min(o.bar_h_px, o.pw / 2));
                 if (r_top >= 1.0 && top_ext > 0) {
                     std::vector<double> tb(static_cast<size_t>(top_ext) * 4);
@@ -2368,7 +2372,8 @@ void WindowStreamer::menubar_loop() {
         const int strip_bottom = strip_top + bar_h_px;
         const int bar_x = static_cast<int>(std::lround(left / k));
         const int bar_y = static_cast<int>(std::lround(strip_top / k));
-        const int width = g.w;
+        const int host_w = std::max(1, static_cast<int>(std::lround((right - left) / k)));
+        const int width = std::min(g.w, host_w);
         const int bar_right = left + static_cast<int>(std::lround(width * k));
         bool over_space = cur.x >= left && cur.x < right &&
                           (room ? (cur.y >= strip_top && cur.y < top) : (cur.y >= wa.top && cur.y <= wa.top + 1));
@@ -2388,7 +2393,7 @@ void WindowStreamer::menubar_loop() {
         if (over_zone || menus_open || t - menubar_click_ms_.load() < 600) hover_until = t + 250;
         if (t > hover_until) { hide(); continue; }
         // Show, or follow the window / the app's menus.
-        const int skirt = (room && g.w >= 120) ? 44 : 0;
+        const int skirt = (room && width >= 120) ? 44 : 0;
         const int bar_total_h = menubar_h_ + skirt;
         const std::pair<int, int> want_off{bar_x - menubar_x0_, bar_y};
         auto bar = wins_.find(kMenuBarWid);
