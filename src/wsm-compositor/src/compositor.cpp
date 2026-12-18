@@ -582,6 +582,18 @@ struct RootlessCompositor::Impl {
                     return ht ? ht : HTCLIENT;
                 }
                 break;
+            case WM_SETCURSOR: {
+                // Borderless WS_POPUP windows lack WS_THICKFRAME, so DefWindowProcW resets the
+                // cursor to IDC_ARROW even when WM_NCHITTEST returns a resize edge or corner.
+                const WORD ht = LOWORD(lParam);
+                LPCWSTR cur = nullptr;
+                if (ht == HTLEFT || ht == HTRIGHT) cur = IDC_SIZEWE;
+                else if (ht == HTTOP || ht == HTBOTTOM) cur = IDC_SIZENS;
+                else if (ht == HTTOPLEFT || ht == HTBOTTOMRIGHT) cur = IDC_SIZENWSE;
+                else if (ht == HTTOPRIGHT || ht == HTBOTTOMLEFT) cur = IDC_SIZENESW;
+                if (cur) { SetCursor(LoadCursorW(nullptr, cur)); return TRUE; }
+                break;
+            }
             case WM_NCLBUTTONDOWN:
                 if (wParam == HTMINBUTTON) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
                 if (wParam == HTMAXBUTTON) { self->toggle_fullscreen(wid); return 0; }
