@@ -1191,7 +1191,7 @@ void WindowStreamer::sync_host_window(GuestWin& g) {
         d.style_flags = (1u << 3) | (1u << 6);   // guest-drawn, menu-like (no focus, topmost)
         const int pad_x = g.menubar_child ? kMenuBarPadL : 0;
         d.bounds = {g.x + menubar_off_.first + pad_x, g.y + menubar_off_.second, g.w, g.h};
-        d.visible = 1;
+        d.visible = (g.menubar_child && !g.trim_known && g.w > 40 && g.h > 40) ? 0 : 1;
         compositor_.create_or_update_window(d, g.wid == kMenuBarWid ? "Menu bar" : g.owner);
         return;
     }
@@ -1217,7 +1217,7 @@ void WindowStreamer::sync_host_window(GuestWin& g) {
     d.pid = g.pid;
     d.style_flags = (1u << 3) | (!app_layer(g.layer) ? (1u << 6) : 0u);
     d.bounds = {g.x + off->second.first, g.y + off->second.second, g.w, g.h};
-    d.visible = 1;
+    d.visible = (g.layer == 101 && !g.trim_known && g.w > 40 && g.h > 40) ? 0 : 1;
     compositor_.create_or_update_window(d, g.owner);
     if (!g.created) {
         g.created = true;
@@ -1571,7 +1571,7 @@ void WindowStreamer::capture_loop() {
                     const int x0 = runs[0].second + static_cast<int>(4 * sx);       // after the Apple logo, before the app pill
                     int x1 = runs[1].second;
                     for (size_t i = 2; i < runs.size() && runs[i].first - x1 < static_cast<int>(120 * sx); ++i) x1 = runs[i].second;
-                    x1 += static_cast<int>(12 * sx);
+                    x1 += static_cast<int>(18 * sx);
                     std::lock_guard<std::mutex> lk(mu_);
                     menubar_x0_ = static_cast<int>(x0 / sx);
                     menubar_x1_ = static_cast<int>(x1 / sx);
@@ -1601,7 +1601,7 @@ void WindowStreamer::capture_loop() {
             // at one edge. Keep the last whole frame until the bounds have stopped changing.
             // A resize the user drags on Windows stays live: there the pixels follow the edge.
             const bool user_resizing = resizing == (kIdBase | g.wid);
-            if (!user_resizing && prev.count(g.wid) && now_ms() - g.changed_ms < 250) continue;
+            if (app_layer(g.layer) && !user_resizing && prev.count(g.wid) && now_ms() - g.changed_ms < 250) continue;
             auto geom = std::make_tuple(px, py, pw, ph);
             bool geom_changed = prev_geom[g.wid] != geom;
             // Nothing changed inside this window: no work at all.
@@ -1650,7 +1650,9 @@ void WindowStreamer::capture_loop() {
                 const int bar_rows = std::clamp(mb_h > 0 ? static_cast<int>(std::lround(mb_h * sy)) : ph, 1, std::min(ph, fh - py));
                 const int pad_l = std::min(pw, static_cast<int>(std::lround(kMenuBarPadL * sx)));
                 const int items_w = std::clamp(static_cast<int>((mb_x1 - mb_x0) * sx), 0, std::min(pw - pad_l, fw - px));
-                const int bg_x = std::clamp(px + items_w, 0, fw - 1);
+                // Sample empty bar colour from screen centre so hovering the last menu item
+                // ("Help") never streaks its highlight pill across the rest of the bar.
+                const int bg_x = std::clamp(fw / 2, 0, fw - 1);
                 for (int row = 0; row < bar_rows; ++row) {
                     const uint8_t* r = src + (static_cast<size_t>(py + row) * fw + px) * bpp;
                     uint8_t* d = &o.px[row * stride];
@@ -1697,6 +1699,10 @@ void WindowStreamer::capture_loop() {
                     }
                 uint32_t bg = 0; int best = 0;
                 for (auto& [k, n] : hist) if (n > best) { best = n; bg = k; }
+                // If macOS is still mid-switch and hasn't painted the menu yet (pure dark backdrop),
+                // retry on the next frame instead of locking in bogus trim margins.
+                const bool dark_bg = (bg & 255) < 28 && ((bg >> 8) & 255) < 28 && ((bg >> 16) & 255) < 28;
+                if (dark_bg && now_ms() - g.changed_ms < 200) continue;
                 auto panel_px = [&](int c, int row) {
                     const uint8_t* q = &o.px[(static_cast<size_t>(row) * pw + c) * 4];
                     return std::abs(q[0] - static_cast<int>(bg & 255)) <= 8 && std::abs(q[1] - static_cast<int>((bg >> 8) & 255)) <= 8 &&
@@ -1740,9 +1746,9 @@ void WindowStreamer::capture_loop() {
                         m.trim_l = trim_l; m.trim_r = trim_r; m.trim_t = trim_t; m.trim_b = trim_b;
                         m.x = m.raw_x + trim_l; m.y = m.raw_y + trim_t;
                         m.w = m.raw_w - trim_l - trim_r; m.h = m.raw_h - trim_t - trim_b;
-                        m.changed_ms = now_ms();
-                        sync_host_window(m);
                     }
+                    m.changed_ms = 0;
+                    sync_host_window(m);
                 }
                 continue;   // next round crops the panel alone
             }
