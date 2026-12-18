@@ -1536,8 +1536,8 @@ void WindowStreamer::capture_loop() {
             dx0 = 0; dy0 = 0; dx1 = fw; dy1 = fh;
         }
 
-        int sw, sh, reported_mh = 0, mb_x0 = 0, mb_x1 = 0;
-        { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; reported_mh = reported_menubar_h_; mb_x0 = menubar_x0_; mb_x1 = menubar_x1_; }
+        int sw, sh, reported_mh = 0, mb_x0 = 0, mb_x1 = 0, mb_h = 0;
+        { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; reported_mh = reported_menubar_h_; mb_x0 = menubar_x0_; mb_x1 = menubar_x1_; mb_h = menubar_h_; }
         double sx = static_cast<double>(fw) / sw, sy = static_cast<double>(fh) / sh;
         compositor_.set_frame_density(static_cast<float>(sx));
         if (dy0 < static_cast<int>(48 * sy) && fw > 200 && fh > 100) {
@@ -1571,12 +1571,12 @@ void WindowStreamer::capture_loop() {
                     menubar_x0_ = static_cast<int>(x0 / sx);
                     menubar_x1_ = static_cast<int>(x1 / sx);
                     menubar_h_ = reported_mh > 0 ? reported_mh : static_cast<int>(bar_h / sy);
-                    mb_x0 = menubar_x0_; mb_x1 = menubar_x1_;
+                    mb_x0 = menubar_x0_; mb_x1 = menubar_x1_; mb_h = menubar_h_;
                 }
             }
         }
 
-        struct Out { uint32_t wid; int pw, ph, y0, y1; bool full; std::vector<uint8_t> px; double radius = 24; };
+        struct Out { uint32_t wid; int pw, ph, y0, y1; bool full; std::vector<uint8_t> px; double radius = 24; int bar_h_px = 0; double scale = 1.0; uint8_t skirt_bg[4]{0, 0, 0, 255}; };
         std::vector<Out> outs;
         for (const GuestWin& g : list) {
             int px = static_cast<int>(g.x * sx), py = static_cast<int>(g.y * sy);
@@ -1585,7 +1585,7 @@ void WindowStreamer::capture_loop() {
             if (px < 0) { pw += px; px = 0; }
             if (py < 0) { ph += py; py = 0; }
             if (!is_menubar && px + pw > fw) pw = fw - px;
-            if (py + ph > fh) ph = fh - py;
+            if (!is_menubar && py + ph > fh) ph = fh - py;
             if (pw <= 0 || ph <= 0) continue;
             // While a window is moving inside the runtime, its reported bounds trail the pixels;
             // presenting then would show the wrong area (flicker). Wait until it settles.
@@ -1634,15 +1634,17 @@ void WindowStreamer::capture_loop() {
                 if (auto wi = wins_.find(g.wid); wi != wins_.end()) wi->second.covered_rects = static_cast<int>(cover.size());
             }
             Out o{g.wid, pw, ph, 0, ph - 1, true, {}};
-            o.radius = full.count(g.wid) ? 0.0 : (app_layer(g.layer) ? 24.0 : 8.0) * std::min(sx, sy);
+            o.scale = std::min(sx, sy);
+            o.radius = full.count(g.wid) ? 0.0 : (app_layer(g.layer) ? 24.0 : 8.0) * o.scale;
             o.px.resize(static_cast<size_t>(pw) * ph * 4);
             const size_t stride = static_cast<size_t>(pw) * 4;
             if (is_menubar) {
                 // Copy the app's menu items and cleanly extend the bar's background across the
                 // full app window width without pulling in macOS's right-side status icons.
+                const int bar_rows = std::clamp(mb_h > 0 ? static_cast<int>(std::lround(mb_h * sy)) : ph, 1, std::min(ph, fh - py));
                 const int items_w = std::clamp(static_cast<int>((mb_x1 - mb_x0) * sx), 0, std::min(pw, fw - px));
                 const int bg_x = std::clamp(px + items_w, 0, fw - 1);
-                for (int row = 0; row < ph; ++row) {
+                for (int row = 0; row < bar_rows; ++row) {
                     const uint8_t* r = src + (static_cast<size_t>(py + row) * fw + px) * bpp;
                     uint8_t* d = &o.px[row * stride];
                     if (bpp == 4) {
@@ -1657,6 +1659,11 @@ void WindowStreamer::capture_loop() {
                         const uint8_t* bgp = src + (static_cast<size_t>(py + row) * fw + bg_x) * 3;
                         for (int c = items_w; c < pw; ++c, d += 4) { d[0] = bgp[2]; d[1] = bgp[1]; d[2] = bgp[0]; d[3] = 255; }
                     }
+                }
+                if (ph > bar_rows) {
+                    o.bar_h_px = bar_rows;
+                    const uint8_t* last_bg = &o.px[static_cast<size_t>(bar_rows - 1) * stride + static_cast<size_t>(pw - 1) * 4];
+                    o.skirt_bg[0] = last_bg[0]; o.skirt_bg[1] = last_bg[1]; o.skirt_bg[2] = last_bg[2]; o.skirt_bg[3] = 255;
                 }
             } else {
                 for (int row = 0; row < ph; ++row) {
@@ -1785,8 +1792,101 @@ void WindowStreamer::capture_loop() {
 
         for (Out& o : outs) {
             const size_t stride = static_cast<size_t>(o.pw) * 4;
-            if (bpp == 4) for (size_t i = 3; i < o.px.size(); i += 4) o.px[i] = 255;
-            round_window_pixels(o.px.data(), o.pw, o.ph, o.radius);
+            if (o.wid == kMenuBarWid && o.bar_h_px > 0) {
+                // Top bar: round only the top-left and top-right corners; leave the bottom flat
+                // and extend two concave corner cusps downward that hug the app window's rounded
+                // top corners while staying transparent (click-through) over the window itself.
+                for (size_t i = 3; i < static_cast<size_t>(o.bar_h_px) * stride; i += 4) o.px[i] = 255;
+                std::memset(o.px.data() + static_cast<size_t>(o.bar_h_px) * stride, 0,
+                            static_cast<size_t>(o.ph - o.bar_h_px) * stride);
+                auto eval_cubic = [](double a, double b, double c, double d, double t) {
+                    const double u = 1.0 - t;
+                    return u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+                };
+                auto cont_x = [&](double y_norm) {
+                    if (y_norm <= 0.0) return 1.52866483;
+                    if (y_norm >= 1.52866483) return 0.0;
+                    struct Seg { double x0, y0, x1, y1, x2, y2, x3, y3; };
+                    static constexpr Seg kSegs[3] = {
+                        {1.52866483, 0.0, 1.08849323, 0.0, 0.86840689, 0.0, 0.63149399, 0.07491100},
+                        {0.63149399, 0.07491100, 0.37282392, 0.16906013, 0.16906013, 0.37282392, 0.07491100, 0.63149399},
+                        {0.07491100, 0.63149399, 0.0, 0.86840689, 0.0, 1.08849323, 0.0, 1.52866483},
+                    };
+                    for (const auto& s : kSegs) {
+                        if (y_norm >= s.y0 && y_norm <= s.y3) {
+                            double lo = 0.0, hi = 1.0;
+                            for (int k = 0; k < 16; ++k) {
+                                const double mid = 0.5 * (lo + hi);
+                                if (eval_cubic(s.y0, s.y1, s.y2, s.y3, mid) < y_norm) lo = mid; else hi = mid;
+                            }
+                            return eval_cubic(s.x0, s.x1, s.x2, s.x3, 0.5 * (lo + hi));
+                        }
+                    }
+                    return 0.0;
+                };
+                // 1. Round top-left and top-right corners of the menu bar itself.
+                const double r_top = std::min(12.0 * o.scale, std::min(o.bar_h_px, o.pw / 2) / 1.52866483);
+                const int top_ext = std::min(static_cast<int>(std::ceil(r_top * 1.52866483)), std::min(o.bar_h_px, o.pw / 2));
+                if (r_top >= 1.0 && top_ext > 0) {
+                    std::vector<double> tb(static_cast<size_t>(top_ext) * 4);
+                    for (int i = 0; i < top_ext * 4; ++i) tb[static_cast<size_t>(i)] = r_top * cont_x(((i + 0.5) / 4.0) / r_top);
+                    for (int y = 0; y < top_ext; ++y) {
+                        for (int x = 0; x < top_ext; ++x) {
+                            double cov = 1.0;
+                            if (y <= x) {
+                                const double b0 = tb[static_cast<size_t>(x) * 4];
+                                if (y >= b0) break;
+                                cov = 0.25 * (std::clamp(y + 1.0 - b0, 0.0, 1.0) + std::clamp(y + 1.0 - tb[static_cast<size_t>(x) * 4 + 1], 0.0, 1.0) +
+                                              std::clamp(y + 1.0 - tb[static_cast<size_t>(x) * 4 + 2], 0.0, 1.0) + std::clamp(y + 1.0 - tb[static_cast<size_t>(x) * 4 + 3], 0.0, 1.0));
+                            } else {
+                                const double b0 = tb[static_cast<size_t>(y) * 4];
+                                if (x >= b0) continue;
+                                cov = 0.25 * (std::clamp(x + 1.0 - b0, 0.0, 1.0) + std::clamp(x + 1.0 - tb[static_cast<size_t>(y) * 4 + 1], 0.0, 1.0) +
+                                              std::clamp(x + 1.0 - tb[static_cast<size_t>(y) * 4 + 2], 0.0, 1.0) + std::clamp(x + 1.0 - tb[static_cast<size_t>(y) * 4 + 3], 0.0, 1.0));
+                            }
+                            if (cov >= 1.0) continue;
+                            for (int xx : {x, o.pw - 1 - x}) {
+                                auto* p = &o.px[(static_cast<size_t>(y) * o.pw + xx) * 4];
+                                for (int c = 0; c < 4; ++c) p[c] = static_cast<uint8_t>(p[c] * cov + 0.5);
+                            }
+                        }
+                    }
+                }
+                // 2. Concave skirt hugging the app window's 28 pt continuous rounded top corners.
+                const int skirt_h = o.ph - o.bar_h_px;
+                const double r_win = std::min(28.0 * o.scale, std::min(skirt_h, o.pw / 2) / 1.52866483);
+                const int win_ext = std::min(static_cast<int>(std::ceil(r_win * 1.52866483)), std::min(skirt_h, o.pw / 2));
+                if (r_win >= 1.0 && win_ext > 0) {
+                    std::vector<double> wb(static_cast<size_t>(win_ext) * 4);
+                    for (int i = 0; i < win_ext * 4; ++i) wb[static_cast<size_t>(i)] = r_win * cont_x(((i + 0.5) / 4.0) / r_win);
+                    for (int sy_i = 0; sy_i < win_ext; ++sy_i) {
+                        for (int x = 0; x < win_ext; ++x) {
+                            double wcov = 1.0;
+                            if (sy_i <= x) {
+                                const double b0 = wb[static_cast<size_t>(x) * 4];
+                                if (sy_i >= b0) break;
+                                wcov = 0.25 * (std::clamp(sy_i + 1.0 - b0, 0.0, 1.0) + std::clamp(sy_i + 1.0 - wb[static_cast<size_t>(x) * 4 + 1], 0.0, 1.0) +
+                                               std::clamp(sy_i + 1.0 - wb[static_cast<size_t>(x) * 4 + 2], 0.0, 1.0) + std::clamp(sy_i + 1.0 - wb[static_cast<size_t>(x) * 4 + 3], 0.0, 1.0));
+                            } else {
+                                const double b0 = wb[static_cast<size_t>(sy_i) * 4];
+                                if (x >= b0) continue;
+                                wcov = 0.25 * (std::clamp(x + 1.0 - b0, 0.0, 1.0) + std::clamp(x + 1.0 - wb[static_cast<size_t>(sy_i) * 4 + 1], 0.0, 1.0) +
+                                               std::clamp(x + 1.0 - wb[static_cast<size_t>(sy_i) * 4 + 2], 0.0, 1.0) + std::clamp(x + 1.0 - wb[static_cast<size_t>(sy_i) * 4 + 3], 0.0, 1.0));
+                            }
+                            if (wcov >= 1.0) continue;
+                            const double a = std::clamp((1.0 - wcov) * 1.15, 0.0, 1.0);
+                            const int yy = o.bar_h_px + sy_i;
+                            for (int xx : {x, o.pw - 1 - x}) {
+                                auto* p = &o.px[(static_cast<size_t>(yy) * o.pw + xx) * 4];
+                                for (int c = 0; c < 4; ++c) p[c] = static_cast<uint8_t>(o.skirt_bg[c] * a + 0.5);
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (bpp == 4) for (size_t i = 3; i < o.px.size(); i += 4) o.px[i] = 255;
+                round_window_pixels(o.px.data(), o.pw, o.ph, o.radius);
+            }
             // Only upload the rows that changed since the last frame of this window.
             auto& last = prev[o.wid];
             o.full = last.size() != o.px.size();
@@ -1930,6 +2030,7 @@ bool WindowStreamer::on_mouse_move(const proto::InputMouseMoveEvent& ev) {
     int gx = g.x + ev.x;
     if (g.wid == kMenuBarWid) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (ev.y >= menubar_h_) return true;
         if (menubar_x1_ > menubar_x0_) gx = std::min(gx, menubar_x1_);
     }
     // Hover alone stays on VNC (no screendump churn), but right after a click, key or scroll
@@ -1949,6 +2050,7 @@ bool WindowStreamer::on_mouse_button(const proto::InputMouseButtonEvent& ev) {
     int gx = g.x + ev.x;
     if (g.wid == kMenuBarWid) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (ev.y >= menubar_h_) return true;
         if (menubar_x1_ > menubar_x0_) gx = std::min(gx, menubar_x1_);
     }
     if (ev.pressed && !focus_guest_window(g, true, gx, g.y + ev.y)) {
@@ -2286,17 +2388,19 @@ void WindowStreamer::menubar_loop() {
         if (over_zone || menus_open || t - menubar_click_ms_.load() < 600) hover_until = t + 250;
         if (t > hover_until) { hide(); continue; }
         // Show, or follow the window / the app's menus.
+        const int skirt = (room && g.w >= 120) ? 44 : 0;
+        const int bar_total_h = menubar_h_ + skirt;
         const std::pair<int, int> want_off{bar_x - menubar_x0_, bar_y};
         auto bar = wins_.find(kMenuBarWid);
         const bool changed = bar == wins_.end() || menubar_pid_ != g.pid || menubar_off_ != want_off ||
-                             bar->second.x != menubar_x0_ || bar->second.w != width || bar->second.h != menubar_h_;
+                             bar->second.x != menubar_x0_ || bar->second.w != width || bar->second.h != bar_total_h;
         if (!changed) continue;
         if (menubar_pid_ != g.pid && shown) { compositor_.destroy_window(kIdBase | kMenuBarWid); wins_.erase(kMenuBarWid); }
         menubar_pid_ = g.pid;
         menubar_off_ = want_off;
         GuestWin& b = wins_[kMenuBarWid];
         b.wid = kMenuBarWid; b.pid = g.pid; b.layer = 25; b.owner = g.owner; b.bundle = g.bundle;
-        b.x = menubar_x0_; b.y = 0; b.w = width; b.h = menubar_h_;
+        b.x = menubar_x0_; b.y = 0; b.w = width; b.h = bar_total_h;
         b.z = 1 << 30;                    // in front of everything in the runtime, like the real bar
         b.changed_ms = 0; b.last_hash = 0;
         sync_host_window(b);
