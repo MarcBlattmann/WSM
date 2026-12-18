@@ -1148,6 +1148,10 @@ void WindowStreamer::apply_window_list(const std::string& list) {
             }
         }
     }
+    if (resize_resync_wid_ && !resize_window_ && now_ms() - resize_end_ms_ >= 150) {
+        if (auto rit = wins_.find(resize_resync_wid_); rit != wins_.end()) sync_host_window(rit->second);
+        resize_resync_wid_ = 0;
+    }
     if (!disconnected) restack_host_windows();
     if (!disconnected) leave_native_fullscreen();
 }
@@ -2308,6 +2312,7 @@ void WindowStreamer::on_resize_drag(uint64_t window_id, int phase, int edge, int
         std::lock_guard<std::mutex> lk(mu_);
         resize_window_ = 0;
         resize_end_ms_ = now_ms();
+        resize_resync_wid_ = g.wid;
         last_press_ms_ = now_ms();   // fast frames while the app redraws at its new size
     }
 }

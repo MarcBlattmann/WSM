@@ -227,8 +227,8 @@ struct RootlessCompositor::Impl {
             v.width = std::min(v.width, entry.surface_w / d * k);
             v.height = std::min(v.height, entry.surface_h / d * k);
         }
-        if (entry.anchor_right) v.x = client_w - v.width;
-        if (entry.anchor_bottom) v.y = client_h - v.height;
+        if (entry.anchor_right) v.x = std::max(0.0f, client_w - v.width);
+        if (entry.anchor_bottom) v.y = std::max(0.0f, client_h - v.height);
         return v;
     }
 
