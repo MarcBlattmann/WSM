@@ -1665,9 +1665,11 @@ void WindowStreamer::capture_loop() {
                 // The app's own dropdowns, popovers, sheets and menus: nothing foreign to hide
                 // (their own Windows window covers that spot), and masking them froze the parent
                 // around them, e.g. Safari's address bar above its Favorites dropdown.
-                // Except menus opened from WSM's menu bar: on Windows they hang from the bar, so
-                // their pixels inside the app's window would show as a second copy of the menu.
-                if (w2.pid == g.pid && !w2.menubar_child) {
+                // Except menus opened from WSM's menu bar over an app window: on Windows they hang
+                // from the bar, so their pixels inside the app's window would show as a second copy
+                // of the menu. Sibling/child menus (e.g. a submenu over its parent menu) share the
+                // same menubar offset on Windows, so masking them only corrupts the parent's edge.
+                if (w2.pid == g.pid && (!w2.menubar_child || g.menubar_child)) {
                     int ox0 = static_cast<int>(w2.x * sx) - px, oy0 = static_cast<int>(w2.y * sy) - py;
                     int ox1 = static_cast<int>((w2.x + w2.w) * sx) - px, oy1 = static_cast<int>((w2.y + w2.h) * sy) - py;
                     ox0 = std::max(ox0, 0); oy0 = std::max(oy0, 0); ox1 = std::min(ox1, pw); oy1 = std::min(oy1, ph);
@@ -2110,9 +2112,11 @@ bool WindowStreamer::on_mouse_move(const proto::InputMouseMoveEvent& ev) {
     int gx = g.x + ev.x;
     if (g.wid == kMenuBarWid) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (ev.y >= menubar_h_ || ev.x < kMenuBarPadL) return true;
+        // Ignore the concave skirt, left padding + Apple-menu guard band, and empty right extension
+        // so moving along the bar can never trigger macOS's Apple (power/restart) menu or status icons.
+        if (ev.y >= menubar_h_ || ev.x < kMenuBarPadL + 8) return true;
         gx = g.x + ev.x - kMenuBarPadL;
-        if (menubar_x1_ > menubar_x0_) gx = std::min(gx, menubar_x1_);
+        if (menubar_x1_ > menubar_x0_ && gx >= menubar_x1_) return true;
     }
     // Hover alone stays on VNC (no screendump churn), but right after a click, key or scroll
     // the pointer is usually walking through a menu or popover: keep frames fast meanwhile.
@@ -2125,15 +2129,15 @@ bool WindowStreamer::on_mouse_button(const proto::InputMouseButtonEvent& ev) {
     if (!lookup(ev.window_id, g)) return false;
     if (ev.button > 2) return true;
     const uint32_t bit = 1u << ev.button;
-    if (g.wid == kMenuBarWid && ev.pressed) menubar_click_ms_.store(now_ms());
     release_held_input(false, {}, static_cast<int>(ev.button));
     if (!ev.pressed && (suppressed_buttons_.fetch_and(~bit) & bit)) return true;
     int gx = g.x + ev.x;
     if (g.wid == kMenuBarWid) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (ev.y >= menubar_h_ || ev.x < kMenuBarPadL) return true;
+        if (ev.y >= menubar_h_ || ev.x < kMenuBarPadL + 8) return true;
         gx = g.x + ev.x - kMenuBarPadL;
-        if (menubar_x1_ > menubar_x0_) gx = std::min(gx, menubar_x1_);
+        if (menubar_x1_ > menubar_x0_ && gx >= menubar_x1_) return true;
+        if (ev.pressed) menubar_click_ms_.store(now_ms());
     }
     if (ev.pressed && !focus_guest_window(g, true, gx, g.y + ev.y)) {
         suppressed_buttons_.fetch_or(bit); return true;
