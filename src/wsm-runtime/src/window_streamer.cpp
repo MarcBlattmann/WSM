@@ -151,7 +151,7 @@ while (true) {
     // App windows, panels and menus (up to 101); never macOS's own overlays above that (the
     // first-login "Installer Progress" Apple logo is at 993-996 and covers the whole screen).
     if (L < 0 || L >= 500 || L == 20 || L == 24 || L == 25) continue;
-    if (skip[o] || w.kCGWindowAlpha === 0) continue;
+    if (skip[o] || w.kCGWindowAlpha === 0 || (L >= 20 && w.kCGWindowAlpha < 0.95)) continue;
     var b = w.kCGWindowBounds;
     if (b.Width < 24 || b.Height < 16) continue;
     if (b.Width > 2 * f.size.width || b.Height > 2 * f.size.height) continue;   // backdrops, not windows
@@ -1093,7 +1093,9 @@ void WindowStreamer::apply_window_list(const std::string& list) {
     for (auto& [wid, g] : wins_) {
         if (wid == kMenuBarWid) continue;     // WSM's own menu bar strip
         if (seen.count(wid)) { g.missing = 0; continue; }
-        if (disconnected || ++g.missing >= 3) gone.push_back(wid);
+        // App windows wait 3 lists (~150 ms) to survive activation blips; transient menus vanish
+        // immediately so they never linger showing dark backdrop pixels after closing.
+        if (disconnected || !app_layer(g.layer) || ++g.missing >= 3) gone.push_back(wid);
     }
     for (uint32_t wid : gone) {
         compositor_.destroy_window(kIdBase | wid);
@@ -1718,23 +1720,26 @@ void WindowStreamer::capture_loop() {
                     m.trim_known = true;
                     // Only a clear frame of see-through margin is cut (a menu over a page of
                     // its own colour shows as it was).
+                    const int cx = static_cast<int>(-std::min(m.raw_x, 0) * sx);   // cols cut off left of the screen
                     const int cy = static_cast<int>(-std::min(m.raw_y, 0) * sy);   // rows cut off above the screen
-                    const int tl = static_cast<int>(l / sx), tr = static_cast<int>((pw - 1 - r) / sx);
-                    const int tt = static_cast<int>((t + cy) / sy), tb = static_cast<int>((ph - 1 - b) / sy);
-                    // macOS menu drop shadows are symmetric left-to-right, while the bottom shadow
-                    // is deeper than the top. Trim horizontal and vertical separately, stepping
-                    // 1 pt inside the dark outer shadow hairline when a margin is present.
-                    int hx = (tl > 6 && tr > 6) ? std::min(tl, tr)
-                           : (tl > 6 || tr > 6) ? std::min(std::max(tl, tr), 36) : 0;
-                    if (hx > 0) ++hx;
-                    if (3 * hx >= m.raw_w) hx = 0;
-                    int top_m = (tt > 6 && 3 * tt < m.raw_h) ? std::min(tt + 1, 40) : 0;
-                    int bot_m = (tb > 6 && 3 * tb < m.raw_h) ? tb + 1 : 0;
-                    if (top_m + bot_m >= m.raw_h / 2) { top_m = 0; bot_m = 0; }
-                    if (hx > 0 || top_m > 0 || bot_m > 0) {
-                        m.trim_l = hx; m.trim_r = hx; m.trim_t = top_m; m.trim_b = bot_m;
-                        m.x = m.raw_x + hx; m.y = m.raw_y + top_m;
-                        m.w = m.raw_w - 2 * hx; m.h = m.raw_h - top_m - bot_m;
+                    int tl = static_cast<int>((l + cx) / sx), tr = static_cast<int>((pw - 1 - r) / sx);
+                    int tt = static_cast<int>((t + cy) / sy), tb = static_cast<int>((ph - 1 - b) / sy);
+                    // macOS Tahoe menu windows include a ~70 pt transparent shadow border around
+                    // the panel. Trim each side independently (mirroring horizontal only if one
+                    // side matched a same-coloured window behind it) and step 1 pt past the outer
+                    // shadow hairline, keeping a valid panel size (>= 60x24 pt).
+                    if (tl <= 6 && tr > 6 && m.raw_w - 2 * tr >= 60) tl = tr;
+                    else if (tr <= 6 && tl > 6 && m.raw_w - 2 * tl >= 60) tr = tl;
+                    int trim_l = tl > 6 ? tl + 1 : 0;
+                    int trim_r = tr > 6 ? tr + 1 : 0;
+                    if (m.raw_w - trim_l - trim_r < 60) { trim_l = 0; trim_r = 0; }
+                    int trim_t = tt > 6 ? tt + 1 : 0;
+                    int trim_b = tb > 6 ? tb + 1 : 0;
+                    if (m.raw_h - trim_t - trim_b < 24) { trim_t = 0; trim_b = 0; }
+                    if (trim_l > 0 || trim_r > 0 || trim_t > 0 || trim_b > 0) {
+                        m.trim_l = trim_l; m.trim_r = trim_r; m.trim_t = trim_t; m.trim_b = trim_b;
+                        m.x = m.raw_x + trim_l; m.y = m.raw_y + trim_t;
+                        m.w = m.raw_w - trim_l - trim_r; m.h = m.raw_h - trim_t - trim_b;
                         m.changed_ms = now_ms();
                         sync_host_window(m);
                     }
