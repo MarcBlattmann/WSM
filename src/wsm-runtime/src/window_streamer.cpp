@@ -1113,8 +1113,13 @@ void WindowStreamer::apply_window_list(const std::string& list) {
             if (!app_layer(s.layer) && menubar_pid_ == s.pid) {
                 bool sibling_open = false;
                 for (const auto& [ow, o] : wins_) sibling_open |= o.menubar_child;
-                if (s.y <= menubar_h_ + 12 || sibling_open || now_ms() - menubar_click_ms_.load() < 3000)
+                if (s.y <= menubar_h_ + 12 || sibling_open || now_ms() - menubar_click_ms_.load() < 3000) {
                     wins_[wid].menubar_child = true;
+                    // On macOS 26 (Tahoe), top-bar menu CGWindowBounds start right below the menu
+                    // bar (y >= menubar_h_ - 4) with no shadow padding; only macOS 27 wraps menus
+                    // in a ~75 pt shadow frame (y < 0) that needs pixel trimming.
+                    if (menubar_h_ > 0 && s.y >= menubar_h_ - 4) wins_[wid].trim_known = true;
+                }
             }
             // A normal-layer window that opens inside another window of its app, hanging from
             // that window's toolbar, is a list or popover of it (Safari's address bar suggestions,
@@ -1137,7 +1142,10 @@ void WindowStreamer::apply_window_list(const std::string& list) {
         } else {
             GuestWin& g = it->second;
             const bool raw_moved = g.raw_x != s.x || g.raw_y != s.y || g.raw_w != s.w || g.raw_h != s.h;
-            if (raw_moved) { g.trim_known = false; g.trim_l = g.trim_t = g.trim_r = g.trim_b = 0; }
+            if (raw_moved) {
+                g.trim_l = g.trim_t = g.trim_r = g.trim_b = 0;
+                g.trim_known = (g.menubar_child && menubar_h_ > 0 && s.y >= menubar_h_ - 4);
+            }
             g.raw_x = s.x; g.raw_y = s.y; g.raw_w = s.w; g.raw_h = s.h;
             const int nx = s.x + g.trim_l, ny = s.y + g.trim_t, nw = s.w - g.trim_l - g.trim_r, nh = s.h - g.trim_t - g.trim_b;
             bool moved = g.x != nx || g.y != ny || g.w != nw || g.h != nh;
@@ -1647,7 +1655,7 @@ void WindowStreamer::capture_loop() {
             Out o{g.wid, pw, ph, 0, ph - 1, true, {}};
             o.scale = std::min(sx, sy);
             o.radius = full.count(g.wid) ? 0.0
-                     : (app_layer(g.layer) ? 24.0 : (g.menubar_child || g.layer == 101 ? 12.0 : 8.0)) * o.scale;
+                     : (app_layer(g.layer) ? 24.0 : (g.menubar_child || g.layer == 101 ? 16.0 : 8.0)) * o.scale;
             o.px.resize(static_cast<size_t>(pw) * ph * 4);
             const size_t stride = static_cast<size_t>(pw) * 4;
             if (is_menubar) {
@@ -1736,22 +1744,19 @@ void WindowStreamer::capture_loop() {
                     const int cy = static_cast<int>(-std::min(m.raw_y, 0) * sy);   // rows cut off above the screen
                     int tl = static_cast<int>((l + cx) / sx), tr = static_cast<int>((pw - 1 - r) / sx);
                     int tt = static_cast<int>((t + cy) / sy), tb = static_cast<int>((ph - 1 - b) / sy);
-                    // macOS 27 wraps menus in a ~70 pt transparent shadow border on all four sides,
-                    // whereas macOS 26 reports exact panel bounds with no shadow border. Only trim
-                    // top/bottom when a horizontal shadow margin is also present, so translucent
-                    // Liquid Glass menus overlapping a bright window below never get cropped at the
-                    // bottom (e.g. losing "Start Dictation..." / "Emoji & Symbols").
-                    if (tl <= 6 && tr > 6 && m.raw_w - 2 * tr >= 60) tl = tr;
-                    else if (tr <= 6 && tl > 6 && m.raw_w - 2 * tl >= 60) tr = tl;
-                    int trim_l = tl > 6 ? tl + 1 : 0;
-                    int trim_r = tr > 6 ? tr + 1 : 0;
-                    if (m.raw_w - trim_l - trim_r < 60) { trim_l = 0; trim_r = 0; }
-                    int trim_t = 0, trim_b = 0;
-                    if (trim_l > 0 || trim_r > 0) {
-                        const int max_v = std::max(trim_l, trim_r) + 20;
-                        trim_t = tt > 6 ? std::min(tt + 1, max_v) : 0;
-                        trim_b = tb > 6 ? std::min(tb + 1, max_v) : 0;
-                        if (m.raw_h - trim_t - trim_b < 24) { trim_t = 0; trim_b = 0; }
+                    // macOS 27 wraps menus in a ~75 pt transparent shadow border on all four sides
+                    // (symmetric horizontally and vertically), whereas macOS 26 reports exact panel
+                    // bounds. Only trim when all four sides show a clear symmetric shadow border so
+                    // translucent Liquid Glass menus straddling dark desktop and light app windows
+                    // are never cropped.
+                    const bool has_shadow_frame = tl > 10 && tr > 10 && tt > 10 && tb > 10 &&
+                                                  std::abs(tl - tr) <= 25 && std::abs(tt - tb) <= 35;
+                    int trim_l = has_shadow_frame ? tl + 1 : 0;
+                    int trim_r = has_shadow_frame ? tr + 1 : 0;
+                    int trim_t = has_shadow_frame ? tt + 1 : 0;
+                    int trim_b = has_shadow_frame ? tb + 1 : 0;
+                    if (m.raw_w - trim_l - trim_r < 60 || m.raw_h - trim_t - trim_b < 24) {
+                        trim_l = trim_r = trim_t = trim_b = 0;
                     }
                     if (trim_l > 0 || trim_r > 0 || trim_t > 0 || trim_b > 0) {
                         m.trim_l = trim_l; m.trim_r = trim_r; m.trim_t = trim_t; m.trim_b = trim_b;
