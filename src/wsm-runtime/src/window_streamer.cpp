@@ -1739,7 +1739,15 @@ void WindowStreamer::capture_loop() {
                 }
                 if (ph > bar_rows) {
                     o.bar_h_px = bar_rows;
-                    const uint8_t* last_bg = &o.px[static_cast<size_t>(bar_rows - 1) * stride + static_cast<size_t>(pw - 1) * 4];
+                    // Row bar_rows - 1 is macOS's 1 px dark bottom separator shadow (RGB ~1,1,1);
+                    // sample the bar body row above it so the concave skirt matches the bar colour
+                    // seamlessly with no black seam.
+                    const int bg_row = std::max(0, bar_rows - 2);
+                    if (bar_rows >= 2) {
+                        std::memcpy(&o.px[static_cast<size_t>(bar_rows - 1) * stride],
+                                    &o.px[static_cast<size_t>(bg_row) * stride], stride);
+                    }
+                    const uint8_t* last_bg = &o.px[static_cast<size_t>(bg_row) * stride + static_cast<size_t>(pw - 1) * 4];
                     o.skirt_bg[0] = last_bg[0]; o.skirt_bg[1] = last_bg[1]; o.skirt_bg[2] = last_bg[2]; o.skirt_bg[3] = 255;
                 }
             } else {
@@ -1941,9 +1949,9 @@ void WindowStreamer::capture_loop() {
                         }
                     }
                 }
-                // 2. Concave skirt hugging the app window's 28 pt continuous rounded top corners.
+                // 2. Concave skirt hugging the app window's 26 pt continuous rounded top corners.
                 const int skirt_h = o.ph - o.bar_h_px;
-                const double r_win = std::min(28.0 * o.scale, std::min(skirt_h, o.pw / 2) / 1.52866483);
+                const double r_win = std::min(26.0 * o.scale, std::min(skirt_h, o.pw / 2) / 1.52866483);
                 const int win_ext = std::min(static_cast<int>(std::ceil(r_win * 1.52866483)), std::min(skirt_h, o.pw / 2));
                 if (r_win >= 1.0 && win_ext > 0) {
                     std::vector<double> wb(static_cast<size_t>(win_ext) * 4);
