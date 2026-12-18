@@ -1171,7 +1171,15 @@ void WindowStreamer::apply_window_list(const std::string& list) {
             const int nx = s.x + g.trim_l, ny = s.y + g.trim_t, nw = s.w - g.trim_l - g.trim_r, nh = s.h - g.trim_t - g.trim_b;
             bool moved = g.x != nx || g.y != ny || g.w != nw || g.h != nh;
             g.x = nx; g.y = ny; g.w = nw; g.h = nh; g.layer = g.toolbar_popup ? kPopupLayer : s.layer; g.z = s.z;
-            if (moved) { list_changed = true; g.last_hash = 0; g.changed_ms = now_ms(); sync_host_window(g); }
+            if (moved) {
+                if (auto pit = host_pin_.find(wid); pit != host_pin_.end()) {
+                    if (now_ms() < pit->second.until_ms)
+                        pid_offset_[g.pid] = {pit->second.hx - g.x, pit->second.hy - g.y};
+                    else
+                        host_pin_.erase(pit);
+                }
+                list_changed = true; g.last_hash = 0; g.changed_ms = now_ms(); sync_host_window(g);
+            }
             // An app still launching reports no bundle ID with its first window (macOS has not
             // registered it yet): its taskbar button had no icon and no group of its own for
             // good. Once the ID comes, the window takes them.
@@ -2383,47 +2391,71 @@ void WindowStreamer::dump_loop() {
 }
 
 void WindowStreamer::fit_offscreen_windows() {
-    struct Fit { uint32_t wid, pid; int x, y, w, h, z; };
+    struct Fit { uint32_t wid, pid; int x, y, w, h, z, tx, ty; };
     std::vector<Fit> todo;
     std::vector<FocusBounds> all;
     int sw = 0, sh = 0, top_limit = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        // Not while the user is busy in the runtime: the drag uses the same pointer.
-        if (now_ms() - last_input_ms_.load() < 1500) return;
+        // Not while the user is busy, resizing, placing, or interacting with a menu: the drag
+        // uses the same pointer.
+        if (now_ms() - last_input_ms_.load() < 700 || resize_window_ || place_busy_) return;
         {
             std::lock_guard<std::mutex> hk(held_mu_);
             if (held_buttons_) return;
         }
+        for (const auto& [wid, w] : wins_) {
+            if (wid != kMenuBarWid && !app_layer(w.layer)) return;
+        }
         sw = screen_w_; sh = screen_h_;
         top_limit = menubar_h_ > 0 ? menubar_h_ : 30;
+        const bool have_bar = menubar_h_ > 0 && menubar_x0_ > kMenuBarPadL;
         std::map<uint32_t, int> per_pid;
         for (const auto& [wid, w] : wins_) if (wid != kMenuBarWid && w.layer == 0) per_pid[w.pid]++;
         for (auto it = fitted_.begin(); it != fitted_.end();) it = wins_.count(*it) ? std::next(it) : fitted_.erase(it);
+        for (auto it = host_pin_.begin(); it != host_pin_.end();)
+            it = (wins_.count(it->first) && now_ms() < it->second.until_ms) ? std::next(it) : host_pin_.erase(it);
         for (const auto& [wid, w] : wins_) {
             if (wid == kMenuBarWid) continue;
             all.push_back({w.x, w.y, w.w, w.h, w.z});
-            // One app window only: its Windows position is kept through the app's offset.
-            if (w.layer != 0 || fitted_.count(wid) || per_pid[w.pid] != 1 || now_ms() - w.changed_ms < 800) continue;
-            if (w.h > sh - top_limit || w.w > sw || w.y + w.h <= sh) continue;
-            todo.push_back({wid, w.pid, w.x, w.y, w.w, w.h, w.z});
+            // One app window only: its Windows position is kept stationary through host_pin_.
+            if (w.layer != 0 || fitted_.count(wid) || per_pid[w.pid] != 1 || now_ms() - w.changed_ms < 400) continue;
+            if (w.h > sh - top_limit || w.w > sw) continue;
+            int tx = w.x, ty = w.y;
+            if (have_bar && w.w >= 420 && w.h >= 260) {
+                // Align the guest window directly below macOS's menu bar so Liquid Glass dropdown
+                // menus refract the app's own pixels 1:1 instead of stray corners or dark backdrop.
+                tx = std::clamp(menubar_x0_ - kMenuBarPadL, 0, std::max(0, sw - w.w));
+                ty = std::clamp(top_limit, 0, std::max(0, sh - w.h));
+            } else if (w.y + w.h > sh) {
+                ty = std::max(top_limit, sh - w.h - 8);
+            } else {
+                continue;
+            }
+            if (std::abs(tx - w.x) <= 4 && std::abs(ty - w.y) <= 4) {
+                fitted_.insert(wid);
+                continue;
+            }
+            todo.push_back({wid, w.pid, w.x, w.y, w.w, w.h, w.z, tx, ty});
         }
-        for (const auto& f : todo) fitted_.insert(f.wid);
     }
     for (const auto& f : todo) {
         const auto point = visible_title_point({f.x, f.y, f.w, f.h, f.z}, all, sw, sh);
         if (!point) continue;
-        const int dy = std::max(top_limit, sh - f.h - 8) - f.y;   // up, fully on screen
-        if (dy >= 0) continue;
+        const int dx = f.tx - f.x, dy = f.ty - f.y;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            pid_offset_[f.pid].second -= dy;   // the Windows window doesn't move
+            fitted_.insert(f.wid);
+            if (auto it = pid_offset_.find(f.pid); it != pid_offset_.end()) {
+                host_pin_[f.wid] = {f.x + it->second.first, f.y + it->second.second, now_ms() + 1500};
+            }
         }
-        queue_abs(point->first, point->second);
-        queue_events("E{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"left\"}}");
-        queue_abs(point->first, point->second + dy / 2);
-        queue_abs(point->first, point->second + dy);
-        queue_events("E{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"left\"}}");
+        queue_abs(point->first, point->second, false);
+        queue_events("E{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"left\"}}", false);
+        queue_abs(point->first + dx / 3, point->second + dy / 3, false);
+        queue_abs(point->first + dx * 2 / 3, point->second + dy * 2 / 3, false);
+        queue_abs(point->first + dx, point->second + dy, false);
+        queue_events("E{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"left\"}}", false);
     }
 }
 
@@ -2576,6 +2608,7 @@ bool WindowStreamer::on_window_action(const proto::WindowActionEvent& ev) {
         // so later geometry updates from the runtime keep the Windows position.
         if (app_layer(g.layer)) {
             std::lock_guard<std::mutex> lk(mu_);
+            host_pin_.erase(g.wid);
             pid_offset_[g.pid] = {ev.arg1 - g.x, ev.arg2 - g.y};
         }
         return true;

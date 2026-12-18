@@ -151,6 +151,8 @@ private:
     // 900 tall, on a 984-point screen: cut off). Each is moved up inside the runtime once, by
     // dragging its title bar there; its Windows window stays where it is.
     std::set<uint32_t> fitted_;   // (mu_)
+    struct HostPin { int hx = 0, hy = 0; int64_t until_ms = 0; };
+    std::map<uint32_t, HostPin> host_pin_;   // keeps Windows origin fixed while aligning guest window (mu_)
     void fit_offscreen_windows();
     // Setup Assistant (MiniBuddy after an update) showing a screen WSM doesn't click through by
     // itself: its window and the app windows are shown instead of hidden, so the user can answer.
