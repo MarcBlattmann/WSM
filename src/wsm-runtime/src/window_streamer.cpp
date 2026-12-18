@@ -2453,7 +2453,10 @@ void WindowStreamer::menubar_loop() {
             menubar_pid_ = 0;
         };
         auto it = fid ? wins_.find(static_cast<uint32_t>(fid & 0xFFFFFFFFu)) : wins_.end();
-        if (it == wins_.end() || !app_layer(it->second.layer) || menubar_h_ <= 0 || menubar_x1_ <= menubar_x0_) { hide(); continue; }
+        // Only show the hover menu bar on real top-level app windows (layer 0), not on
+        // modal alerts, floating utility panels, or compact dialogs (e.g. "About" boxes).
+        if (it == wins_.end() || it->second.layer != 0 || it->second.w < 420 || it->second.h < 260 ||
+            menubar_h_ <= 0 || menubar_x1_ <= menubar_x0_) { hide(); continue; }
         const GuestWin& g = it->second;
         // The app window as it is on the Windows desktop (wherever the user dragged it).
         if (!have_rect) { hide(); continue; }
