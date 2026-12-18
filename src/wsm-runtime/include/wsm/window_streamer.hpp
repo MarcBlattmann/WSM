@@ -146,6 +146,7 @@ private:
     std::pair<int, int> menubar_off_{0, 0};       // host = runtime + this, for the bar and its menus (mu_)
     uint32_t menubar_pid_ = 0;                     // app whose bar is shown, 0 = hidden (mu_)
     std::atomic<int64_t> menubar_click_ms_{0};
+    std::atomic<int64_t> menu_closed_ms_{0};
     // Windows partly below the runtime's screen have no pixels there (Xcode came back at y 580,
     // 900 tall, on a 984-point screen: cut off). Each is moved up inside the runtime once, by
     // dragging its title bar there; its Windows window stays where it is.

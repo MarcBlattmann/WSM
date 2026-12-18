@@ -133,7 +133,7 @@ var pb = $.NSPasteboard.generalPasteboard, pbKey = null, pbTick = 0;
 function pbText() { var t = pb.stringForType("public.utf8-plain-text"); return (t && !t.isNil()) ? t : null; }
 (function () { var t = pbText(); pbKey = t ? t.length + ":" + t.hash : ""; })();
 while (true) {
-  if (++pbTick % 6 == 0) {
+  if (++pbTick % 12 == 0) {
     var t = pbText(), key = t ? t.length + ":" + t.hash : "";
     if (key != pbKey) {                           // the app copied something: send it to Windows
       pbKey = key;
@@ -141,32 +141,49 @@ while (true) {
         out("C " + ObjC.unwrap(t.dataUsingEncoding($.NSUTF8StringEncoding).base64EncodedStringWithOptions(0)));
     }
   }
-  var info = $.CGWindowListCopyWindowInfo(1 | 16, 0), l = [];
-  if (info && !info.isNil()) { l = ObjC.deepUnwrap(info) || []; info.release; }
-  var r = [], setup = false;
-  for (var i = l.length - 1; i >= 0; i--) {   // back to front
-    var w = l[i], L = w.kCGWindowLayer, o = w.kCGWindowOwnerName || "";
-    if (L >= 0 && L < 500 && w.kCGWindowAlpha !== 0 &&
-        (o === "Setup Assistant" || o === "SetupAssistantSpringboard")) setup = true;
-    // App windows, panels and menus (up to 101); never macOS's own overlays above that (the
-    // first-login "Installer Progress" Apple logo is at 993-996 and covers the whole screen).
-    if (L < 0 || L >= 500 || L == 20 || L == 24 || L == 25) continue;
-    if (skip[o] || w.kCGWindowAlpha === 0 || (L >= 20 && w.kCGWindowAlpha < 0.95)) continue;
-    var b = w.kCGWindowBounds;
-    if (b.Width < 24 || b.Height < 16) continue;
-    if (b.Width > 2 * f.size.width || b.Height > 2 * f.size.height) continue;   // backdrops, not windows
-    var bundle = bid(w.kCGWindowOwnerPID);
-    if (bundle === "__WSM_RESTORE_PLACEHOLDER__") continue; // frozen session previews are not app windows
-    r.push([w.kCGWindowNumber, w.kCGWindowOwnerPID, L, Math.round(b.X), Math.round(b.Y),
-            Math.round(b.Width), Math.round(b.Height), o.replace(/[|;]/g, " "), bundle].join("|"));
+  var info = $.CGWindowListCopyWindowInfo(1 | 16, 0);
+  var r = [], setup = false, hasMenu = false;
+  if (info && !info.isNil()) {
+    var cnt = info.count;
+    for (var i = cnt - 1; i >= 0; i--) {   // back to front
+      var w = info.objectAtIndex(i);
+      var lObj = w.objectForKey("kCGWindowLayer");
+      if (!lObj || lObj.isNil()) continue;
+      var L = lObj.intValue;
+      if (L < 0 || L >= 500) continue;
+      var aObj = w.objectForKey("kCGWindowAlpha");
+      var alpha = (aObj && !aObj.isNil()) ? aObj.doubleValue : 1.0;
+      if (alpha === 0) continue;
+      var oObj = w.objectForKey("kCGWindowOwnerName");
+      var o = (oObj && !oObj.isNil()) ? ObjC.unwrap(oObj) : "";
+      if (o === "Setup Assistant" || o === "SetupAssistantSpringboard") setup = true;
+      // App windows, panels and menus (up to 101); never macOS's own overlays above that (the
+      // first-login "Installer Progress" Apple logo is at 993-996 and covers the whole screen).
+      if (L == 20 || L == 24 || L == 25) continue;
+      if (skip[o] || (L >= 20 && alpha < 0.95)) continue;
+      var b = w.objectForKey("kCGWindowBounds");
+      if (!b || b.isNil()) continue;
+      var bw = b.objectForKey("Width").doubleValue, bh = b.objectForKey("Height").doubleValue;
+      if (bw < 24 || bh < 16) continue;
+      if (bw > 2 * f.size.width || bh > 2 * f.size.height) continue;   // backdrops, not windows
+      var pid = w.objectForKey("kCGWindowOwnerPID").intValue;
+      var bundle = bid(pid);
+      if (bundle === "__WSM_RESTORE_PLACEHOLDER__") continue; // frozen session previews are not app windows
+      var num = w.objectForKey("kCGWindowNumber").intValue;
+      var bx = b.objectForKey("X").doubleValue, by = b.objectForKey("Y").doubleValue;
+      if (L >= 20) hasMenu = true;
+      r.push([num, pid, L, Math.round(bx), Math.round(by),
+              Math.round(bw), Math.round(bh), o.replace(/[|;]/g, " "), bundle].join("|"));
+    }
+    info.release;
   }
   if (setup !== lastSetup) { out("A " + (setup ? "1" : "0")); lastSetup = setup; }
   var s = r.join(";");
-  if (s != last || ++n % 80 == 0) { out("W " + s); last = s; } else out("K");
-  // CGWindowListCopyWindowInfo's arrays are never freed in JXA (~3.5 MB a minute, #219): hand over to
-  // a fresh reporter every 10 minutes. WSM starts the next one without dropping any window.
-  if (++iter >= 12000) { out("R"); break; }
-  delay(0.05);
+  if (s != last || ++n % 160 == 0) { out("W " + s); last = s; } else out("K");
+  // CGWindowListCopyWindowInfo's arrays can retain memory in JXA (#219): hand over to
+  // a fresh reporter periodically. WSM starts the next one without dropping any window.
+  if (++iter >= 24000) { out("R"); break; }
+  delay(hasMenu ? 0.012 : 0.025);
 }
 )JXA";
 
@@ -1097,13 +1114,17 @@ void WindowStreamer::apply_window_list(const std::string& list) {
         // immediately so they never linger showing dark backdrop pixels after closing.
         if (disconnected || !app_layer(g.layer) || ++g.missing >= 3) gone.push_back(wid);
     }
+    bool list_changed = !gone.empty();
     for (uint32_t wid : gone) {
+        if (auto it = wins_.find(wid); it != wins_.end() && it->second.menubar_child)
+            menu_closed_ms_.store(now_ms());
         compositor_.destroy_window(kIdBase | wid);
         wins_.erase(wid);
     }
     for (auto& [wid, s] : seen) {
         auto it = wins_.find(wid);
         if (it == wins_.end()) {
+            list_changed = true;
             wins_[wid] = s;
             wins_[wid].raw_x = s.x; wins_[wid].raw_y = s.y; wins_[wid].raw_w = s.w; wins_[wid].raw_h = s.h;
             // Menus of the bar's app that hang from the menu bar (moving along the bar opens the
@@ -1150,7 +1171,7 @@ void WindowStreamer::apply_window_list(const std::string& list) {
             const int nx = s.x + g.trim_l, ny = s.y + g.trim_t, nw = s.w - g.trim_l - g.trim_r, nh = s.h - g.trim_t - g.trim_b;
             bool moved = g.x != nx || g.y != ny || g.w != nw || g.h != nh;
             g.x = nx; g.y = ny; g.w = nw; g.h = nh; g.layer = g.toolbar_popup ? kPopupLayer : s.layer; g.z = s.z;
-            if (moved) { g.last_hash = 0; g.changed_ms = now_ms(); sync_host_window(g); }
+            if (moved) { list_changed = true; g.last_hash = 0; g.changed_ms = now_ms(); sync_host_window(g); }
             // An app still launching reports no bundle ID with its first window (macOS has not
             // registered it yet): its taskbar button had no icon and no group of its own for
             // good. Once the ID comes, the window takes them.
@@ -1163,6 +1184,10 @@ void WindowStreamer::apply_window_list(const std::string& list) {
     }
     if (!disconnected) restack_host_windows();
     if (!disconnected) leave_native_fullscreen();
+    if (list_changed) {
+        cap_kick_.store(true);
+        cap_cv_.notify_one();
+    }
 }
 
 // macOS put another app in front by itself (an app opening a window, one quitting, a Dock or
@@ -1589,6 +1614,13 @@ void WindowStreamer::capture_loop() {
             }
         }
 
+        bool any_bar_menu = false;
+        for (const GuestWin& w : list) if (w.menubar_child) { any_bar_menu = true; break; }
+        const int64_t now_cap = now_ms();
+        const bool bar_menu_active = any_bar_menu ||
+                                     (now_cap - menubar_click_ms_.load() < 350) ||
+                                     (now_cap - menu_closed_ms_.load() < 150);
+
         struct Out { uint32_t wid; int pw, ph, y0, y1; bool full; std::vector<uint8_t> px; double radius = 24; int bar_h_px = 0; double scale = 1.0; uint8_t skirt_bg[4]{0, 0, 0, 255}; };
         std::vector<Out> outs;
         for (const GuestWin& g : list) {
@@ -1600,9 +1632,16 @@ void WindowStreamer::capture_loop() {
             if (!is_menubar && px + pw > fw) pw = fw - px;
             if (!is_menubar && py + ph > fh) ph = fh - py;
             if (pw <= 0 || ph <= 0) continue;
-            // While a window is moving inside the runtime, its reported bounds trail the pixels;
-            // presenting then would show the wrong area (flicker). Wait until it settles.
-            if (now_ms() - g.changed_ms < 60) continue;
+            // While a top-bar menu or submenu is opening/open/fading, hold existing app windows on
+            // their clean pre-menu frame so macOS drawing a dropdown or submenu over the app in
+            // the shared framebuffer never bakes a shifted ghost copy into the app window.
+            if (bar_menu_active && app_layer(g.layer) && !g.menubar_child && prev.count(g.wid)) {
+                redo.insert(g.wid);
+                continue;
+            }
+            // While an app window is moving inside the runtime, its reported bounds trail the pixels;
+            // presenting then would show the wrong area (flicker). Menus present immediately.
+            if (app_layer(g.layer) && !g.menubar_child && now_ms() - g.changed_ms < 60) continue;
             // An app moving or resizing its own window (a player fitting a new video, a window
             // animating open or to a new size) reports its bounds after the pixels have already
             // moved, frame by frame, so each crop in between held a strip of the macOS desktop
@@ -1969,7 +2008,8 @@ void WindowStreamer::capture_loop() {
         if (vnc) {
             // Event driven: wake when QEMU sends changed pixels or the window list changes.
             std::unique_lock<std::mutex> lk(cap_mu_);
-            cap_cv_.wait_for(lk, std::chrono::milliseconds(100), [&] { return cap_kick_.exchange(false); });
+            const int wait_ms = (bar_menu_active || !redo.empty()) ? 25 : 100;
+            cap_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] { return cap_kick_.exchange(false); });
         } else {
             // Screendumps: as fast as they come while the user types or clicks; ~6 fps otherwise
             // (only when VNC isn't available).
