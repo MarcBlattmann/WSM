@@ -1181,7 +1181,7 @@ void WindowStreamer::restack_host_windows() {
 }
 
 // Caller holds mu_.
-static constexpr int kMenuBarPadL = 10;
+static constexpr int kMenuBarPadL = 8;
 
 void WindowStreamer::sync_host_window(GuestWin& g) {
     if (g.wid == kMenuBarWid || g.menubar_child) {
@@ -1568,7 +1568,7 @@ void WindowStreamer::capture_loop() {
                     if (!ink && start >= 0) { runs.push_back({start, x - 1}); start = -1; }
                 }
                 if (runs.size() >= 2 && runs[0].first < static_cast<int>(60 * sx)) {
-                    const int x0 = runs[0].second + static_cast<int>(10 * sx);      // after the Apple logo
+                    const int x0 = runs[0].second + static_cast<int>(4 * sx);       // after the Apple logo, before the app pill
                     int x1 = runs[1].second;
                     for (size_t i = 2; i < runs.size() && runs[i].first - x1 < static_cast<int>(120 * sx); ++i) x1 = runs[i].second;
                     x1 += static_cast<int>(12 * sx);
