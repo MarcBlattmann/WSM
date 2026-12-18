@@ -136,10 +136,17 @@ int main() {
     for (size_t i = 3; i < dark_pixels.size(); i += 4) dark_pixels[i] = 255;
     round_window_pixels(dark_pixels.data(), 80, 60, 24);
     CHECK(dark_pixels[(24 * 80 + 24) * 4 + 3] == 255);
-    // Continuous squircle clips deeper along the corner transition (y=0, x=24) than a plain circle.
+    // Continuous squircle clips deeper along the corner transition (y=0, x=24) than a plain circle,
+    // and replaces dark backdrop-blended boundary pixels along the shoulder with clean interior colour.
     std::vector<uint8_t> tahoe_pixels(200 * 200 * 4, 255);
+    // Simulate dark backdrop contamination on the top-edge shoulder (y=0, x=27) of a white window.
+    tahoe_pixels[(0 * 200 + 27) * 4 + 0] = 60;
+    tahoe_pixels[(0 * 200 + 27) * 4 + 1] = 60;
+    tahoe_pixels[(0 * 200 + 27) * 4 + 2] = 60;
     round_window_pixels(tahoe_pixels.data(), 200, 200, 28);
     CHECK(tahoe_pixels[(0 * 200 + 24) * 4 + 3] < 128);
+    CHECK(tahoe_pixels[(0 * 200 + 27) * 4 + 3] > 0 && tahoe_pixels[(0 * 200 + 27) * 4 + 3] < 255);
+    CHECK(tahoe_pixels[(0 * 200 + 27) * 4 + 0] == tahoe_pixels[(0 * 200 + 27) * 4 + 3]);
     CHECK(tahoe_pixels[(7 * 200 + 7) * 4 + 3] == 0);
     CHECK(tahoe_pixels[(12 * 200 + 12) * 4 + 3] == 255);
     for (size_t i = 0; i < tahoe_pixels.size(); i += 4) CHECK(tahoe_pixels[i] <= tahoe_pixels[i + 3]);
