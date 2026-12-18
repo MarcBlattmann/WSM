@@ -2272,13 +2272,18 @@ void WindowStreamer::on_resize_drag(uint64_t window_id, int phase, int edge, int
         std::lock_guard<std::mutex> lk(mu_);
         if (auto it = pid_offset_.find(g.pid); it != pid_offset_.end()) off = it->second;
     }
-    const bool left = edge == WMSZ_LEFT || edge == WMSZ_BOTTOMLEFT;
-    const bool right = edge == WMSZ_RIGHT || edge == WMSZ_BOTTOMRIGHT;
+    const bool left = edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT;
+    const bool right = edge == WMSZ_RIGHT || edge == WMSZ_TOPRIGHT || edge == WMSZ_BOTTOMRIGHT;
+    const bool top = edge == WMSZ_TOP || edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT;
     const bool bottom = edge == WMSZ_BOTTOM || edge == WMSZ_BOTTOMLEFT || edge == WMSZ_BOTTOMRIGHT;
-    if (!left && !right && !bottom) return;
+    if (!left && !right && !top && !bottom) return;
+    const bool corner = (left || right) && (top || bottom);
     auto grab = [&](int rx, int ry, int rw, int rh, int& px, int& py) {
-        px = left ? rx : right ? rx + rw - 1 : rx + rw / 2;
-        py = bottom ? ry + rh - 1 : ry + rh / 2;
+        // On macOS Tahoe's continuous rounded corners (~26 pt radius), the outer square corner
+        // of the bounding box lies outside the window; inset corner drags onto the curved edge.
+        const int inset = corner ? std::min({7, rw / 4, rh / 4}) : 0;
+        px = left ? rx + inset : right ? rx + rw - 1 - inset : rx + rw / 2;
+        py = top ? ry + inset : bottom ? ry + rh - 1 - inset : ry + rh / 2;
     };
     int px = 0, py = 0;
     if (phase == 0) {
@@ -2325,7 +2330,7 @@ bool WindowStreamer::on_window_action(const proto::WindowActionEvent& ev) {
         // so later geometry updates from the runtime keep the Windows position.
         if (app_layer(g.layer)) {
             std::lock_guard<std::mutex> lk(mu_);
-            pid_offset_[g.pid] = {ev.arg1 - g.x, ev.arg2 - g.y};
+            if (!resize_window_) pid_offset_[g.pid] = {ev.arg1 - g.x, ev.arg2 - g.y};
         }
         return true;
     }
