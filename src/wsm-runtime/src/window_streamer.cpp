@@ -1628,9 +1628,15 @@ void WindowStreamer::capture_loop() {
                     continue;
                 }
                 // Plus its shadow, which macOS draws outside the window's bounds (deeper below).
+                // Use raw guest bounds for menu windows so no part of a menu can leak through into
+                // the app window underneath it.
+                const int w2x = w2.raw_w > 0 ? w2.raw_x : w2.x;
+                const int w2y = w2.raw_h > 0 ? w2.raw_y : w2.y;
+                const int w2w = w2.raw_w > 0 ? w2.raw_w : w2.w;
+                const int w2h = w2.raw_h > 0 ? w2.raw_h : w2.h;
                 const int sh_side = app_layer(w2.layer) ? 28 : 12, sh_below = app_layer(w2.layer) ? 44 : 16;
-                int ox0 = static_cast<int>((w2.x - sh_side) * sx) - px, oy0 = static_cast<int>((w2.y - sh_side) * sy) - py;
-                int ox1 = static_cast<int>((w2.x + w2.w + sh_side) * sx) - px, oy1 = static_cast<int>((w2.y + w2.h + sh_below) * sy) - py;
+                int ox0 = static_cast<int>((w2x - sh_side) * sx) - px, oy0 = static_cast<int>((w2y - sh_side) * sy) - py;
+                int ox1 = static_cast<int>((w2x + w2w + sh_side) * sx) - px, oy1 = static_cast<int>((w2y + w2h + sh_below) * sy) - py;
                 ox0 = std::max(ox0, 0); oy0 = std::max(oy0, 0); ox1 = std::min(ox1, pw); oy1 = std::min(oy1, ph);
                 if (ox0 < ox1 && oy0 < oy1) cover.push_back({ox0, oy0, ox1, oy1});
             }
@@ -1730,18 +1736,23 @@ void WindowStreamer::capture_loop() {
                     const int cy = static_cast<int>(-std::min(m.raw_y, 0) * sy);   // rows cut off above the screen
                     int tl = static_cast<int>((l + cx) / sx), tr = static_cast<int>((pw - 1 - r) / sx);
                     int tt = static_cast<int>((t + cy) / sy), tb = static_cast<int>((ph - 1 - b) / sy);
-                    // macOS Tahoe menu windows include a ~70 pt transparent shadow border around
-                    // the panel. Trim each side independently (mirroring horizontal only if one
-                    // side matched a same-coloured window behind it) and step 1 pt past the outer
-                    // shadow hairline, keeping a valid panel size (>= 60x24 pt).
+                    // macOS 27 wraps menus in a ~70 pt transparent shadow border on all four sides,
+                    // whereas macOS 26 reports exact panel bounds with no shadow border. Only trim
+                    // top/bottom when a horizontal shadow margin is also present, so translucent
+                    // Liquid Glass menus overlapping a bright window below never get cropped at the
+                    // bottom (e.g. losing "Start Dictation..." / "Emoji & Symbols").
                     if (tl <= 6 && tr > 6 && m.raw_w - 2 * tr >= 60) tl = tr;
                     else if (tr <= 6 && tl > 6 && m.raw_w - 2 * tl >= 60) tr = tl;
                     int trim_l = tl > 6 ? tl + 1 : 0;
                     int trim_r = tr > 6 ? tr + 1 : 0;
                     if (m.raw_w - trim_l - trim_r < 60) { trim_l = 0; trim_r = 0; }
-                    int trim_t = tt > 6 ? tt + 1 : 0;
-                    int trim_b = tb > 6 ? tb + 1 : 0;
-                    if (m.raw_h - trim_t - trim_b < 24) { trim_t = 0; trim_b = 0; }
+                    int trim_t = 0, trim_b = 0;
+                    if (trim_l > 0 || trim_r > 0) {
+                        const int max_v = std::max(trim_l, trim_r) + 20;
+                        trim_t = tt > 6 ? std::min(tt + 1, max_v) : 0;
+                        trim_b = tb > 6 ? std::min(tb + 1, max_v) : 0;
+                        if (m.raw_h - trim_t - trim_b < 24) { trim_t = 0; trim_b = 0; }
+                    }
                     if (trim_l > 0 || trim_r > 0 || trim_t > 0 || trim_b > 0) {
                         m.trim_l = trim_l; m.trim_r = trim_r; m.trim_t = trim_t; m.trim_b = trim_b;
                         m.x = m.raw_x + trim_l; m.y = m.raw_y + trim_t;
@@ -2164,9 +2175,21 @@ void WindowStreamer::release_held_input(bool all, const std::string& except_key,
 
 void WindowStreamer::on_focus_lost() {
     release_held_input(true);
-    // A click on the menu bar strip never takes focus; anything else outside the app windows
-    // ends the bar for now.
-    if (now_ms() - menubar_click_ms_.load() > 1500) focused_host_id_.store(0);
+    // Focus left WSM for another Windows app (WS_EX_NOACTIVATE menu/bar clicks never trigger
+    // this): hide the hover bar immediately and dismiss any open macOS dropdown menu so it
+    // does not stay floating topmost over other Windows apps.
+    focused_host_id_.store(0);
+    bool has_menu = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [wid, g] : wins_) {
+            if (wid != kMenuBarWid && !app_layer(g.layer)) { has_menu = true; break; }
+        }
+    }
+    if (has_menu) {
+        queue_events("E{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"esc\"}}}");
+        queue_events("E{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"esc\"}}}");
+    }
 }
 
 bool WindowStreamer::on_key(const proto::InputKeyEvent& ev) {
