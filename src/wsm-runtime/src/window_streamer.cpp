@@ -110,8 +110,9 @@ try {
   var cur = ws.desktopImageURLForScreen(sc);
   if (!cur || cur.isNil() || ObjC.unwrap(cur.path) != png) ws.setDesktopImageURLForScreenOptionsError(u, sc, $(), null);
 } catch (e) {}
-var f = $.NSScreen.mainScreen.frame;
-out("S " + Math.round(f.size.width) + " " + Math.round(f.size.height));
+var f = $.NSScreen.mainScreen.frame, vf = $.NSScreen.mainScreen.visibleFrame;
+var mh = Math.round(f.size.height - (vf.origin.y + vf.size.height));
+out("S " + Math.round(f.size.width) + " " + Math.round(f.size.height) + (mh >= 18 && mh <= 44 ? " " + mh : ""));
 var skip = {"Window Server":1,"Dock":1,"SystemUIServer":1,"Control Center":1,"Spotlight":1,
   "Notification Center":1,"NotificationCenter":1,"WindowManager":1,"Wallpaper":1,"loginwindow":1,
   "TextInputMenuAgent":1,"TextInputSwitcher":1,"universalAccessAuthWarn":1,"CursorUIViewService":1,
@@ -832,10 +833,12 @@ void WindowStreamer::watch_loop() {
                 if (line == "K" || line.rfind("W ", 0) == 0) received_output = true;
                 if (line == "R") { handover = true; continue; }
                 if (line.rfind("S ", 0) == 0) {
-                    int w = 0, h = 0;
-                    if (std::sscanf(line.c_str() + 2, "%d %d", &w, &h) == 2 && w > 0 && h > 0) {
+                    int w = 0, h = 0, mh = 0;
+                    const int got = std::sscanf(line.c_str() + 2, "%d %d %d", &w, &h, &mh);
+                    if (got >= 2 && w > 0 && h > 0) {
                         std::lock_guard<std::mutex> lk(mu_);
                         screen_w_ = w; screen_h_ = h;
+                        if (got >= 3 && mh >= 18 && mh <= 44) { reported_menubar_h_ = mh; menubar_h_ = mh; }
                     }
                     if (!watching_.exchange(true)) {
                         std::thread([this] {
@@ -1533,19 +1536,20 @@ void WindowStreamer::capture_loop() {
             dx0 = 0; dy0 = 0; dx1 = fw; dy1 = fh;
         }
 
-        int sw, sh;
-        { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
+        int sw, sh, reported_mh = 0, mb_x0 = 0, mb_x1 = 0;
+        { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; reported_mh = reported_menubar_h_; mb_x0 = menubar_x0_; mb_x1 = menubar_x1_; }
         double sx = static_cast<double>(fw) / sw, sy = static_cast<double>(fh) / sh;
         compositor_.set_frame_density(static_cast<float>(sx));
         if (dy0 < static_cast<int>(48 * sy) && fw > 200 && fh > 100) {
-            // The runtime's menu bar: its height (rows the colour of its top row), and the
-            // app's menus between the Apple logo and the first long gap (the status icons are
-            // far to the right).
+            // The runtime's menu bar: prefer the exact height from NSScreen.visibleFrame so
+            // dark desktop backdrops below the bar never inflate the scan past the real bar.
             auto pix = [&](int x, int y) { return src + (static_cast<size_t>(y) * fw + x) * bpp; };
             const uint8_t* bg = pix(fw / 2, 1);
             auto same = [&](const uint8_t* q) { return std::abs(q[0] - bg[0]) < 12 && std::abs(q[1] - bg[1]) < 12 && std::abs(q[2] - bg[2]) < 12; };
-            int bar_h = 0;
-            while (bar_h < std::min(fh, static_cast<int>(48 * sy)) && same(pix(fw / 2, bar_h))) ++bar_h;
+            int bar_h = reported_mh > 0 ? std::min(fh, static_cast<int>(std::lround(reported_mh * sy))) : 0;
+            if (bar_h == 0) {
+                while (bar_h < std::min(fh, static_cast<int>(32 * sy)) && same(pix(fw / 2, bar_h))) ++bar_h;
+            }
             if (bar_h >= static_cast<int>(18 * sy)) {
                 std::vector<std::pair<int, int>> runs;
                 int start = -1;
@@ -1566,7 +1570,8 @@ void WindowStreamer::capture_loop() {
                     std::lock_guard<std::mutex> lk(mu_);
                     menubar_x0_ = static_cast<int>(x0 / sx);
                     menubar_x1_ = static_cast<int>(x1 / sx);
-                    menubar_h_ = static_cast<int>(bar_h / sy);
+                    menubar_h_ = reported_mh > 0 ? reported_mh : static_cast<int>(bar_h / sy);
+                    mb_x0 = menubar_x0_; mb_x1 = menubar_x1_;
                 }
             }
         }
@@ -1576,9 +1581,10 @@ void WindowStreamer::capture_loop() {
         for (const GuestWin& g : list) {
             int px = static_cast<int>(g.x * sx), py = static_cast<int>(g.y * sy);
             int pw = static_cast<int>(g.w * sx), ph = static_cast<int>(g.h * sy);
+            const bool is_menubar = g.wid == kMenuBarWid;
             if (px < 0) { pw += px; px = 0; }
             if (py < 0) { ph += py; py = 0; }
-            if (px + pw > fw) pw = fw - px;
+            if (!is_menubar && px + pw > fw) pw = fw - px;
             if (py + ph > fh) ph = fh - py;
             if (pw <= 0 || ph <= 0) continue;
             // While a window is moving inside the runtime, its reported bounds trail the pixels;
@@ -1631,11 +1637,34 @@ void WindowStreamer::capture_loop() {
             o.radius = full.count(g.wid) ? 0.0 : (app_layer(g.layer) ? 24.0 : 8.0) * std::min(sx, sy);
             o.px.resize(static_cast<size_t>(pw) * ph * 4);
             const size_t stride = static_cast<size_t>(pw) * 4;
-            for (int row = 0; row < ph; ++row) {
-                const uint8_t* r = src + (static_cast<size_t>(py + row) * fw + px) * bpp;
-                if (bpp == 4) { std::memcpy(&o.px[row * stride], r, stride); continue; }
-                uint8_t* d = &o.px[row * stride];
-                for (int c = 0; c < pw; ++c, r += 3, d += 4) { d[0] = r[2]; d[1] = r[1]; d[2] = r[0]; d[3] = 255; }
+            if (is_menubar) {
+                // Copy the app's menu items and cleanly extend the bar's background across the
+                // full app window width without pulling in macOS's right-side status icons.
+                const int items_w = std::clamp(static_cast<int>((mb_x1 - mb_x0) * sx), 0, std::min(pw, fw - px));
+                const int bg_x = std::clamp(px + items_w, 0, fw - 1);
+                for (int row = 0; row < ph; ++row) {
+                    const uint8_t* r = src + (static_cast<size_t>(py + row) * fw + px) * bpp;
+                    uint8_t* d = &o.px[row * stride];
+                    if (bpp == 4) {
+                        if (items_w > 0) std::memcpy(d, r, static_cast<size_t>(items_w) * 4);
+                        const uint8_t* bgp = src + (static_cast<size_t>(py + row) * fw + bg_x) * 4;
+                        for (int c = items_w; c < pw; ++c) {
+                            uint8_t* outp = d + static_cast<size_t>(c) * 4;
+                            outp[0] = bgp[0]; outp[1] = bgp[1]; outp[2] = bgp[2]; outp[3] = 255;
+                        }
+                    } else {
+                        for (int c = 0; c < items_w; ++c, r += 3, d += 4) { d[0] = r[2]; d[1] = r[1]; d[2] = r[0]; d[3] = 255; }
+                        const uint8_t* bgp = src + (static_cast<size_t>(py + row) * fw + bg_x) * 3;
+                        for (int c = items_w; c < pw; ++c, d += 4) { d[0] = bgp[2]; d[1] = bgp[1]; d[2] = bgp[0]; d[3] = 255; }
+                    }
+                }
+            } else {
+                for (int row = 0; row < ph; ++row) {
+                    const uint8_t* r = src + (static_cast<size_t>(py + row) * fw + px) * bpp;
+                    if (bpp == 4) { std::memcpy(&o.px[row * stride], r, stride); continue; }
+                    uint8_t* d = &o.px[row * stride];
+                    for (int c = 0; c < pw; ++c, r += 3, d += 4) { d[0] = r[2]; d[1] = r[1]; d[2] = r[0]; d[3] = 255; }
+                }
             }
             // A menu from WSM's bar: find its panel inside its window once (see trim_l). The panel
             // is the one colour that fills most of the middle; columns and rows where that colour
@@ -1673,13 +1702,19 @@ void WindowStreamer::capture_loop() {
                     const int cy = static_cast<int>(-std::min(m.raw_y, 0) * sy);   // rows cut off above the screen
                     const int tl = static_cast<int>(l / sx), tr = static_cast<int>((pw - 1 - r) / sx);
                     const int tt = static_cast<int>((t + cy) / sy), tb = static_cast<int>((ph - 1 - b) / sy);
-                    // The margin is the same on every side (75 points on 27.2): a side whose
-                    // background matched the menu (Safari's white page beside it) reads as
-                    // none, so the widest side found stands for all four.
-                    const int mg = std::max({tl, tr, tt, tb});
-                    if (mg > 6 && 3 * mg < std::min(m.raw_w, m.raw_h)) {
-                        m.trim_l = m.trim_r = m.trim_t = m.trim_b = mg;
-                        m.x = m.raw_x + mg; m.y = m.raw_y + mg; m.w = m.raw_w - 2 * mg; m.h = m.raw_h - 2 * mg;
+                    // macOS menu drop shadows are symmetric left-to-right, while the bottom shadow
+                    // is deeper than the top. Applying max(tl,tr,tt,tb) to every side cropped off
+                    // the left edge and top items of menus; trim horizontal and vertical separately.
+                    int hx = (tl > 6 && tr > 6) ? std::min(tl, tr)
+                           : (tl > 6 || tr > 6) ? std::min(std::max(tl, tr), 36) : 0;
+                    if (3 * hx >= m.raw_w) hx = 0;
+                    int top_m = (tt > 6 && 3 * tt < m.raw_h) ? std::min(tt, 40) : 0;
+                    int bot_m = (tb > 6 && 3 * tb < m.raw_h) ? tb : 0;
+                    if (top_m + bot_m >= m.raw_h / 2) { top_m = 0; bot_m = 0; }
+                    if (hx > 0 || top_m > 0 || bot_m > 0) {
+                        m.trim_l = hx; m.trim_r = hx; m.trim_t = top_m; m.trim_b = bot_m;
+                        m.x = m.raw_x + hx; m.y = m.raw_y + top_m;
+                        m.w = m.raw_w - 2 * hx; m.h = m.raw_h - top_m - bot_m;
                         m.changed_ms = now_ms();
                         sync_host_window(m);
                     }
@@ -1892,9 +1927,14 @@ void WindowStreamer::input_loop() {
 bool WindowStreamer::on_mouse_move(const proto::InputMouseMoveEvent& ev) {
     GuestWin g;
     if (!lookup(ev.window_id, g)) return false;
+    int gx = g.x + ev.x;
+    if (g.wid == kMenuBarWid) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (menubar_x1_ > menubar_x0_) gx = std::min(gx, menubar_x1_);
+    }
     // Hover alone stays on VNC (no screendump churn), but right after a click, key or scroll
     // the pointer is usually walking through a menu or popover: keep frames fast meanwhile.
-    queue_abs(g.x + ev.x, g.y + ev.y, now_ms() - last_press_ms_.load() < 2500);
+    queue_abs(gx, g.y + ev.y, now_ms() - last_press_ms_.load() < 2500);
     return true;
 }
 
@@ -1906,14 +1946,19 @@ bool WindowStreamer::on_mouse_button(const proto::InputMouseButtonEvent& ev) {
     if (g.wid == kMenuBarWid && ev.pressed) menubar_click_ms_.store(now_ms());
     release_held_input(false, {}, static_cast<int>(ev.button));
     if (!ev.pressed && (suppressed_buttons_.fetch_and(~bit) & bit)) return true;
-    if (ev.pressed && !focus_guest_window(g, true, g.x + ev.x, g.y + ev.y)) {
+    int gx = g.x + ev.x;
+    if (g.wid == kMenuBarWid) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (menubar_x1_ > menubar_x0_) gx = std::min(gx, menubar_x1_);
+    }
+    if (ev.pressed && !focus_guest_window(g, true, gx, g.y + ev.y)) {
         suppressed_buttons_.fetch_or(bit); return true;
     }
     if (ev.pressed && ev.button == 0 && app_layer(g.layer) && ev.x >= 0 && ev.x < 90 && ev.y >= 0 && ev.y < 44) {
         std::lock_guard<std::mutex> lk(mu_);   // the red close button area of the title bar
         user_close_ms_[g.pid] = now_ms();
     }
-    queue_abs(g.x + ev.x, g.y + ev.y);
+    queue_abs(gx, g.y + ev.y);
     {
         std::lock_guard<std::mutex> lk(held_mu_);
         if (ev.pressed) held_buttons_ |= bit;
@@ -2221,7 +2266,7 @@ void WindowStreamer::menubar_loop() {
         const int strip_bottom = strip_top + bar_h_px;
         const int bar_x = static_cast<int>(std::lround(left / k));
         const int bar_y = static_cast<int>(std::lround(strip_top / k));
-        const int width = std::min(menubar_x1_ - menubar_x0_, g.w);
+        const int width = g.w;
         const int bar_right = left + static_cast<int>(std::lround(width * k));
         bool over_space = cur.x >= left && cur.x < right &&
                           (room ? (cur.y >= strip_top && cur.y < top) : (cur.y >= wa.top && cur.y <= wa.top + 1));
