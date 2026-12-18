@@ -150,6 +150,12 @@ int main() {
     CHECK(tahoe_pixels[(7 * 200 + 7) * 4 + 3] == 0);
     CHECK(tahoe_pixels[(12 * 200 + 12) * 4 + 3] == 255);
     for (size_t i = 0; i < tahoe_pixels.size(); i += 4) CHECK(tahoe_pixels[i] <= tahoe_pixels[i + 3]);
+    // Dark window with a bright 1 px specular bezel along the R=26 curve preserves its bezel luminance.
+    std::vector<uint8_t> dark_bezel(200 * 200 * 4, 28);
+    for (size_t i = 3; i < dark_bezel.size(); i += 4) dark_bezel[i] = 255;
+    dark_bezel[(0 * 200 + 27) * 4 + 0] = 65; dark_bezel[(0 * 200 + 27) * 4 + 1] = 65; dark_bezel[(0 * 200 + 27) * 4 + 2] = 65;
+    round_window_pixels(dark_bezel.data(), 200, 200, 26);
+    CHECK(dark_bezel[(0 * 200 + 27) * 4 + 0] > 35 && dark_bezel[(0 * 200 + 27) * 4 + 0] <= dark_bezel[(0 * 200 + 27) * 4 + 3]);
     for (size_t i = 0; i < corner_pixels.size(); i += 4) CHECK(corner_pixels[i] <= corner_pixels[i+3]);
     CHECK(desktop_elapsed_seconds(" 03:01\n") == 181);
     CHECK(desktop_elapsed_seconds("01:02:03") == 3723);

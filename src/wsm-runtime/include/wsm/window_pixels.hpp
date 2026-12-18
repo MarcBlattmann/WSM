@@ -109,7 +109,20 @@ inline void round_window_pixels(uint8_t* pixels, int width, int height, double r
                     }
                     const int src_x = sx ? (width - 1 - ix) : ix;
                     const auto* src = pixels + (static_cast<size_t>(src_y) * width + src_x) * 4;
-                    for (int c = 0; c < 4; ++c) dst[c] = static_cast<uint8_t>(src[c] * coverage + 0.5);
+                    const int dst_luma = dst[0] + dst[1] + dst[2];
+                    const int src_luma = src[0] + src[1] + src[2];
+                    if (src_luma > dst_luma + 30 && src_luma > 300) {
+                        for (int c = 0; c < 4; ++c) dst[c] = static_cast<uint8_t>(src[c] * coverage + 0.5);
+                    } else {
+                        // Dark window / 1 px specular corner bezel: un-matte WSM's dark backdrop
+                        // (BGR 22, 20, 18) instead of replacing with interior colour so macOS's
+                        // subtle outer corner border stays intact around the curve.
+                        static constexpr double kBg[3] = {22.0, 20.0, 18.0};
+                        const double max_c = 255.0 * coverage;
+                        for (int c = 0; c < 3; ++c)
+                            dst[c] = static_cast<uint8_t>(std::clamp(dst[c] - (1.0 - coverage) * kBg[c], 0.0, max_c) + 0.5);
+                        dst[3] = static_cast<uint8_t>(max_c + 0.5);
+                    }
                 }
             }
         }
